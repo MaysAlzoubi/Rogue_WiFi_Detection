@@ -1,2 +1,17 @@
-print("Rogue Wi-Fi Access Point Detection System")
-print("System started successfully.")
+import sys
+from PySide6.QtWidgets import QApplication
+from login.window import LoginWindow
+
+
+def main():
+    app = QApplication(sys.argv)
+    app.setStyle("Fusion")
+
+    window = LoginWindow()
+    window.show()
+
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()
