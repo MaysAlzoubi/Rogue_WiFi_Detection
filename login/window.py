@@ -24,14 +24,17 @@ from login.design import (
     login_button_style,
 )
 
+from dashboard import DashboardWindow
+
 
 # ==========================================================
-# NEON CARD
+# NEON LOGIN CARD
 # ==========================================================
 
 class NeonCard(QFrame):
 
     def __init__(self, parent=None):
+
         super().__init__(parent)
 
         self.setAttribute(
@@ -61,9 +64,9 @@ class NeonCard(QFrame):
             -5
         )
 
-        # ==================================================
-        # SOFT NEON GLOW
-        # ==================================================
+        # --------------------------------------------------
+        # NEON GLOW
+        # --------------------------------------------------
 
         glow_layers = [
             (14, 18),
@@ -101,9 +104,9 @@ class NeonCard(QFrame):
                 24
             )
 
-        # ==================================================
-        # MAIN CRISP NEON BORDER
-        # ==================================================
+        # --------------------------------------------------
+        # MAIN CRISP BORDER
+        # --------------------------------------------------
 
         main_pen = QPen(
             QColor(
@@ -151,6 +154,8 @@ class LoginWindow(QWidget):
 
         self.password_visible = False
 
+        self.dashboard_window = None
+
         self.setWindowTitle(
             "Rogue Wi-Fi Access Point Detection System"
         )
@@ -168,7 +173,10 @@ class LoginWindow(QWidget):
 
     def setup_ui(self):
 
-        # Background
+        # --------------------------------------------------
+        # BACKGROUND
+        # --------------------------------------------------
+
         self.background = LoginBackground(
             self
         )
@@ -179,7 +187,10 @@ class LoginWindow(QWidget):
 
         self.background.lower()
 
-        # Main layout
+        # --------------------------------------------------
+        # MAIN LAYOUT
+        # --------------------------------------------------
+
         main_layout = QVBoxLayout(
             self
         )
@@ -191,16 +202,15 @@ class LoginWindow(QWidget):
             0
         )
 
-        # Center layout
         center_layout = QVBoxLayout()
 
         center_layout.setAlignment(
             Qt.AlignCenter
         )
 
-        # ==================================================
+        # --------------------------------------------------
         # LOGIN CARD
-        # ==================================================
+        # --------------------------------------------------
 
         card = NeonCard()
 
@@ -208,7 +218,6 @@ class LoginWindow(QWidget):
             470
         )
 
-        # Card layout
         card_layout = QVBoxLayout(
             card
         )
@@ -289,6 +298,34 @@ class LoginWindow(QWidget):
             }
         """)
 
+        # TITLE GLOW
+        title_glow = QGraphicsDropShadowEffect()
+
+        title_glow.setBlurRadius(
+            18
+        )
+
+        title_glow.setXOffset(
+            0
+        )
+
+        title_glow.setYOffset(
+            0
+        )
+
+        title_glow.setColor(
+            QColor(
+                120,
+                220,
+                255,
+                190
+            )
+        )
+
+        title.setGraphicsEffect(
+            title_glow
+        )
+
         card_layout.addWidget(
             title
         )
@@ -315,6 +352,34 @@ class LoginWindow(QWidget):
             }
         """)
 
+        # SUBTITLE GLOW
+        subtitle_glow = QGraphicsDropShadowEffect()
+
+        subtitle_glow.setBlurRadius(
+            22
+        )
+
+        subtitle_glow.setXOffset(
+            0
+        )
+
+        subtitle_glow.setYOffset(
+            0
+        )
+
+        subtitle_glow.setColor(
+            QColor(
+                0,
+                220,
+                255,
+                230
+            )
+        )
+
+        subtitle.setGraphicsEffect(
+            subtitle_glow
+        )
+
         card_layout.addWidget(
             subtitle
         )
@@ -339,6 +404,34 @@ class LoginWindow(QWidget):
                 border: none;
             }
         """)
+
+        # DESCRIPTION GLOW
+        description_glow = QGraphicsDropShadowEffect()
+
+        description_glow.setBlurRadius(
+            12
+        )
+
+        description_glow.setXOffset(
+            0
+        )
+
+        description_glow.setYOffset(
+            0
+        )
+
+        description_glow.setColor(
+            QColor(
+                0,
+                190,
+                255,
+                120
+            )
+        )
+
+        description.setGraphicsEffect(
+            description_glow
+        )
 
         card_layout.addWidget(
             description
@@ -427,7 +520,7 @@ class LoginWindow(QWidget):
         )
 
         # ==================================================
-        # REMEMBER ME / FORGOT PASSWORD
+        # OPTIONS
         # ==================================================
 
         options_layout = QHBoxLayout()
@@ -438,6 +531,8 @@ class LoginWindow(QWidget):
             2,
             0
         )
+
+        # Remember me
 
         self.remember_checkbox = QCheckBox(
             "Remember me"
@@ -467,6 +562,8 @@ class LoginWindow(QWidget):
                 border: 1px solid #18D4FF;
             }
         """)
+
+        # Forgot password
 
         forgot_button = QPushButton(
             "Forgot password?"
@@ -532,6 +629,7 @@ class LoginWindow(QWidget):
         )
 
         # Button glow
+
         button_glow = QGraphicsDropShadowEffect()
 
         button_glow.setBlurRadius(
@@ -563,17 +661,26 @@ class LoginWindow(QWidget):
             self.handle_login
         )
 
+        # Enter key support
+        self.password_input.returnPressed.connect(
+            self.handle_login
+        )
+
+        self.username_input.returnPressed.connect(
+            self.handle_login
+        )
+
         card_layout.addWidget(
             self.login_button
+        )
+
+        card_layout.addSpacing(
+            10
         )
 
         # ==================================================
         # AUTHORIZED PERSONNEL
         # ==================================================
-
-        card_layout.addSpacing(
-            10
-        )
 
         authorized_layout = QHBoxLayout()
 
@@ -641,7 +748,7 @@ class LoginWindow(QWidget):
         )
 
         # ==================================================
-        # ADD CARD
+        # ADD CARD TO CENTER
         # ==================================================
 
         center_layout.addWidget(
@@ -653,7 +760,7 @@ class LoginWindow(QWidget):
         )
 
     # ======================================================
-    # PASSWORD VISIBILITY
+    # TOGGLE PASSWORD
     # ======================================================
 
     def toggle_password(self):
@@ -689,7 +796,7 @@ class LoginWindow(QWidget):
             )
 
     # ======================================================
-    # LOGIN
+    # HANDLE LOGIN
     # ======================================================
 
     def handle_login(self):
@@ -702,16 +809,38 @@ class LoginWindow(QWidget):
             self.password_input.text()
         )
 
+        # --------------------------------------------------
+        # EMPTY FIELDS
+        # --------------------------------------------------
+
+        if not username or not password:
+
+            QMessageBox.warning(
+                self,
+                "Login Required",
+                "Please enter your username and password."
+            )
+
+            return
+
+        # --------------------------------------------------
+        # AUTHENTICATION
+        # --------------------------------------------------
+
         if self.controller.authenticate(
             username,
             password
         ):
 
-            QMessageBox.information(
-                self,
-                "Login Successful",
-                "Welcome, Administrator!"
+            # Open Dashboard
+            self.dashboard_window = (
+                DashboardWindow()
             )
+
+            self.dashboard_window.show()
+
+            # Close Login
+            self.close()
 
         else:
 
@@ -720,6 +849,10 @@ class LoginWindow(QWidget):
                 "Login Failed",
                 "Invalid username or password."
             )
+
+            self.password_input.clear()
+
+            self.password_input.setFocus()
 
     # ======================================================
     # FORGOT PASSWORD
@@ -734,10 +867,13 @@ class LoginWindow(QWidget):
         )
 
     # ======================================================
-    # RESIZE
+    # RESIZE EVENT
     # ======================================================
 
-    def resizeEvent(self, event):
+    def resizeEvent(
+        self,
+        event
+    ):
 
         if hasattr(
             self,
@@ -748,4 +884,6 @@ class LoginWindow(QWidget):
                 self.rect()
             )
 
-        super().resizeEvent(event)
+        super().resizeEvent(
+            event
+        )
