@@ -2,3 +2,6 @@ __pycache__/
 *.pyc
 .vscode/
 *.log
+
+rogue_wifi.db
+login_credentials.db

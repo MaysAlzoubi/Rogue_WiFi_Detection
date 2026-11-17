@@ -8,7 +8,6 @@ from datetime import datetime
 # ==========================================================
 
 BASE_DIR = Path(__file__).resolve().parent
-
 DATABASE_FILE = BASE_DIR / "rogue_wifi.db"
 
 
@@ -17,257 +16,217 @@ DATABASE_FILE = BASE_DIR / "rogue_wifi.db"
 # ==========================================================
 
 class Database:
-
     def __init__(self, database_path=DATABASE_FILE):
-
-        self.database_path = database_path
-
+        self.database_path = str(database_path)
         self.create_tables()
+        self._create_indexes()
+        self._remove_duplicate_detected_aps()
 
     # ======================================================
     # CONNECTION
     # ======================================================
 
     def connect(self):
-
-        connection = sqlite3.connect(
-            self.database_path
-        )
-
+        connection = sqlite3.connect(self.database_path, timeout=15)
         connection.row_factory = sqlite3.Row
-
+        connection.execute("PRAGMA busy_timeout = 15000")
+        connection.execute("PRAGMA foreign_keys = ON")
         return connection
+
+    @staticmethod
+    def _now():
+        return datetime.now().isoformat(timespec="seconds")
+
+    @staticmethod
+    def _normalize_bssid(bssid):
+        return (bssid or "").strip().upper()
 
     # ======================================================
     # CREATE TABLES
     # ======================================================
 
     def create_tables(self):
+        with self.connect() as connection:
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS trusted_networks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ssid TEXT NOT NULL,
+                    bssid TEXT NOT NULL UNIQUE,
+                    description TEXT,
+                    added_at TEXT NOT NULL
+                )
+            """)
 
-        connection = self.connect()
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS detected_aps (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ssid TEXT NOT NULL,
+                    bssid TEXT NOT NULL,
+                    signal INTEGER,
+                    channel INTEGER,
+                    authentication TEXT,
+                    encryption TEXT,
+                    status TEXT NOT NULL,
+                    detected_at TEXT NOT NULL
+                )
+            """)
 
-        cursor = connection.cursor()
+            connection.execute("""
+                CREATE TABLE IF NOT EXISTS alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ssid TEXT NOT NULL,
+                    bssid TEXT NOT NULL,
+                    signal INTEGER,
+                    alert_type TEXT NOT NULL,
+                    message TEXT,
+                    created_at TEXT NOT NULL,
+                    status TEXT NOT NULL
+                )
+            """)
 
-        # --------------------------------------------------
-        # TRUSTED NETWORKS
-        # --------------------------------------------------
+    def _create_indexes(self):
+        with self.connect() as connection:
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_detected_bssid
+                ON detected_aps(bssid)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_detected_time
+                ON detected_aps(detected_at)
+            """)
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS idx_alert_bssid_status
+                ON alerts(bssid, status)
+            """)
 
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS trusted_networks (
-
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-                ssid TEXT NOT NULL,
-
-                bssid TEXT NOT NULL UNIQUE,
-
-                description TEXT,
-
-                added_at TEXT NOT NULL
-
-            )
-        """)
-
-        # --------------------------------------------------
-        # DETECTED ACCESS POINTS
-        # --------------------------------------------------
-
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS detected_aps (
-
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-                ssid TEXT NOT NULL,
-
-                bssid TEXT NOT NULL,
-
-                signal INTEGER,
-
-                channel INTEGER,
-
-                authentication TEXT,
-
-                encryption TEXT,
-
-                status TEXT NOT NULL,
-
-                detected_at TEXT NOT NULL
-
-            )
-        """)
-
-        # --------------------------------------------------
-        # ALERTS
-        # --------------------------------------------------
-
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS alerts (
-
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-
-                ssid TEXT NOT NULL,
-
-                bssid TEXT NOT NULL,
-
-                signal INTEGER,
-
-                alert_type TEXT NOT NULL,
-
-                message TEXT,
-
-                created_at TEXT NOT NULL,
-
-                status TEXT NOT NULL
-
-            )
-        """)
-
-        connection.commit()
-
-        connection.close()
+    def _remove_duplicate_detected_aps(self):
+        """
+        Keep the newest detected_aps row for each BSSID.
+        This table represents the latest known state of each AP,
+        not a separate row for every scan.
+        """
+        with self.connect() as connection:
+            connection.execute("""
+                DELETE FROM detected_aps
+                WHERE id NOT IN (
+                    SELECT MAX(id)
+                    FROM detected_aps
+                    WHERE TRIM(COALESCE(bssid, '')) <> ''
+                    GROUP BY UPPER(TRIM(bssid))
+                )
+                AND TRIM(COALESCE(bssid, '')) <> ''
+            """)
 
     # ======================================================
-    # ADD TRUSTED NETWORK
+    # TRUSTED NETWORKS
     # ======================================================
 
-    def add_trusted_network(
-        self,
-        ssid,
-        bssid,
-        description=""
-    ):
-
-        connection = self.connect()
-
-        cursor = connection.cursor()
-
-        try:
-
-            cursor.execute("""
-                INSERT INTO trusted_networks
-                (
-                    ssid,
-                    bssid,
-                    description,
-                    added_at
-                )
-                VALUES (?, ?, ?, ?)
-            """, (
-                ssid,
-                bssid.upper(),
-                description,
-                datetime.now().isoformat(
-                    timespec="seconds"
-                )
-            ))
-
-            connection.commit()
-
-            return True
-
-        except sqlite3.IntegrityError:
-
+    def add_trusted_network(self, ssid, bssid, description=""):
+        bssid = self._normalize_bssid(bssid)
+        if not ssid or not bssid:
             return False
 
-        finally:
-
-            connection.close()
-
-    # ======================================================
-    # GET TRUSTED NETWORKS
-    # ======================================================
+        try:
+            with self.connect() as connection:
+                connection.execute("""
+                    INSERT INTO trusted_networks
+                    (ssid, bssid, description, added_at)
+                    VALUES (?, ?, ?, ?)
+                """, (
+                    ssid.strip(),
+                    bssid,
+                    description,
+                    self._now()
+                ))
+            return True
+        except sqlite3.IntegrityError:
+            return False
 
     def get_trusted_networks(self):
+        with self.connect() as connection:
+            return connection.execute("""
+                SELECT *
+                FROM trusted_networks
+                ORDER BY ssid COLLATE NOCASE
+            """).fetchall()
 
-        connection = self.connect()
-
-        cursor = connection.cursor()
-
-        cursor.execute("""
-            SELECT *
-            FROM trusted_networks
-            ORDER BY ssid
-        """)
-
-        networks = cursor.fetchall()
-
-        connection.close()
-
-        return networks
-
-    # ======================================================
-    # CHECK IF AP IS TRUSTED
-    # ======================================================
+    def get_trusted_network_by_id(self, network_id):
+        with self.connect() as connection:
+            return connection.execute("""
+                SELECT *
+                FROM trusted_networks
+                WHERE id = ?
+            """, (network_id,)).fetchone()
 
     def is_trusted(self, bssid):
+        bssid = self._normalize_bssid(bssid)
+        if not bssid:
+            return False
 
-        connection = self.connect()
-
-        cursor = connection.cursor()
-
-        cursor.execute("""
-            SELECT id
-            FROM trusted_networks
-            WHERE UPPER(bssid) = ?
-        """, (
-            bssid.upper(),
-        ))
-
-        result = cursor.fetchone()
-
-        connection.close()
-
+        with self.connect() as connection:
+            result = connection.execute("""
+                SELECT id
+                FROM trusted_networks
+                WHERE UPPER(TRIM(bssid)) = ?
+                LIMIT 1
+            """, (bssid,)).fetchone()
         return result is not None
 
-    # ======================================================
-    # REMOVE TRUSTED NETWORK
-    # ======================================================
+    def update_trusted_network(self, network_id, ssid, bssid, description=""):
+        bssid = self._normalize_bssid(bssid)
+        if not ssid or not bssid:
+            return False
+
+        try:
+            with self.connect() as connection:
+                cursor = connection.execute("""
+                    UPDATE trusted_networks
+                    SET ssid = ?, bssid = ?, description = ?
+                    WHERE id = ?
+                """, (ssid.strip(), bssid, description, network_id))
+                return cursor.rowcount > 0
+        except sqlite3.IntegrityError:
+            return False
 
     def remove_trusted_network(self, bssid):
-
-        connection = self.connect()
-
-        cursor = connection.cursor()
-
-        cursor.execute("""
-            DELETE FROM trusted_networks
-            WHERE UPPER(bssid) = ?
-        """, (
-            bssid.upper(),
-        ))
-
-        deleted = cursor.rowcount > 0
-
-        connection.commit()
-
-        connection.close()
-
-        return deleted
+        bssid = self._normalize_bssid(bssid)
+        with self.connect() as connection:
+            cursor = connection.execute("""
+                DELETE FROM trusted_networks
+                WHERE UPPER(TRIM(bssid)) = ?
+            """, (bssid,))
+            return cursor.rowcount > 0
 
     # ======================================================
-    # SAVE DETECTED AP
+    # DETECTED ACCESS POINTS
     # ======================================================
 
     def save_detected_ap(
-        self,
-        ssid,
-        bssid,
-        signal,
-        channel,
-        authentication,
-        encryption,
-        status
+        self, ssid, bssid, signal, channel,
+        authentication, encryption, status
     ):
+        """
+        Insert a new AP once. On later scans, update its existing row.
+        This prevents one database row being created on every scan.
+        """
+        normalized_bssid = self._normalize_bssid(bssid)
+        if not normalized_bssid:
+            return None
 
-        connection = self.connect()
+        detected_at = self._now()
 
-        cursor = connection.cursor()
+        with self.connect() as connection:
+            existing = connection.execute("""
+                SELECT id
+                FROM detected_aps
+                WHERE UPPER(TRIM(bssid)) = ?
+                ORDER BY id DESC
+                LIMIT 1
+            """, (normalized_bssid,)).fetchone()
 
-        cursor.execute("""
-            INSERT INTO detected_aps
-            (
-                ssid,
-                bssid,
+            values = (
+                ssid or "Hidden Network",
+                normalized_bssid,
                 signal,
                 channel,
                 authentication,
@@ -275,135 +234,134 @@ class Database:
                 status,
                 detected_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (
-            ssid,
-            bssid.upper(),
-            signal,
-            channel,
-            authentication,
-            encryption,
-            status,
-            datetime.now().isoformat(
-                timespec="seconds"
-            )
-        ))
 
-        connection.commit()
+            if existing:
+                record_id = existing["id"]
+                connection.execute("""
+                    UPDATE detected_aps
+                    SET ssid = ?, bssid = ?, signal = ?, channel = ?,
+                        authentication = ?, encryption = ?, status = ?,
+                        detected_at = ?
+                    WHERE id = ?
+                """, values + (record_id,))
 
-        connection.close()
+                # Remove any older duplicates for this same BSSID.
+                connection.execute("""
+                    DELETE FROM detected_aps
+                    WHERE UPPER(TRIM(bssid)) = ? AND id <> ?
+                """, (normalized_bssid, record_id))
+                return record_id
 
-    # ======================================================
-    # GET DETECTED ACCESS POINTS
-    # ======================================================
+            cursor = connection.execute("""
+                INSERT INTO detected_aps
+                (
+                    ssid, bssid, signal, channel,
+                    authentication, encryption, status, detected_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """, values)
+            return cursor.lastrowid
 
     def get_detected_aps(self):
+        with self.connect() as connection:
+            return connection.execute("""
+                SELECT *
+                FROM detected_aps
+                ORDER BY id DESC
+            """).fetchall()
 
-        connection = self.connect()
+    def get_detected_ap_count(self):
+        with self.connect() as connection:
+            result = connection.execute("""
+                SELECT COUNT(*) AS total
+                FROM detected_aps
+            """).fetchone()
+            return result["total"]
 
-        cursor = connection.cursor()
+    def get_detected_ap_by_id(self, record_id):
+        with self.connect() as connection:
+            return connection.execute("""
+                SELECT *
+                FROM detected_aps
+                WHERE id = ?
+            """, (record_id,)).fetchone()
 
-        cursor.execute("""
-            SELECT *
-            FROM detected_aps
-            ORDER BY id DESC
-        """)
-
-        access_points = cursor.fetchall()
-
-        connection.close()
-
-        return access_points
+    def delete_detected_ap(self, record_id):
+        """Delete one AP record; this does not disconnect or block the AP."""
+        with self.connect() as connection:
+            cursor = connection.execute("""
+                DELETE FROM detected_aps
+                WHERE id = ?
+            """, (record_id,))
+            return cursor.rowcount > 0
 
     # ======================================================
-    # CREATE ALERT
+    # ALERTS
     # ======================================================
 
-    def create_alert(
-        self,
-        ssid,
-        bssid,
-        signal,
-        alert_type,
-        message
-    ):
+    def create_alert(self, ssid, bssid, signal, alert_type, message):
+        """
+        Avoid creating a new unresolved alert for the same BSSID
+        on every scan. A new alert can be created after the old one
+        has been resolved.
+        """
+        normalized_bssid = self._normalize_bssid(bssid)
+        if not normalized_bssid:
+            return None
 
-        connection = self.connect()
+        with self.connect() as connection:
+            existing = connection.execute("""
+                SELECT id
+                FROM alerts
+                WHERE UPPER(TRIM(bssid)) = ?
+                  AND status = 'New'
+                  AND alert_type = ?
+                ORDER BY id DESC
+                LIMIT 1
+            """, (normalized_bssid, alert_type)).fetchone()
 
-        cursor = connection.cursor()
+            if existing:
+                connection.execute("""
+                    UPDATE alerts
+                    SET ssid = ?, signal = ?, message = ?
+                    WHERE id = ?
+                """, (ssid, signal, message, existing["id"]))
+                return existing["id"]
 
-        cursor.execute("""
-            INSERT INTO alerts
-            (
-                ssid,
-                bssid,
+            cursor = connection.execute("""
+                INSERT INTO alerts
+                (
+                    ssid, bssid, signal, alert_type,
+                    message, created_at, status
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, (
+                ssid or "Hidden Network",
+                normalized_bssid,
                 signal,
                 alert_type,
                 message,
-                created_at,
-                status
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (
-            ssid,
-            bssid.upper(),
-            signal,
-            alert_type,
-            message,
-            datetime.now().isoformat(
-                timespec="seconds"
-            ),
-            "New"
-        ))
-
-        connection.commit()
-
-        connection.close()
-
-    # ======================================================
-    # GET ALERTS
-    # ======================================================
+                self._now(),
+                "New"
+            ))
+            return cursor.lastrowid
 
     def get_alerts(self):
-
-        connection = self.connect()
-
-        cursor = connection.cursor()
-
-        cursor.execute("""
-            SELECT *
-            FROM alerts
-            ORDER BY id DESC
-        """)
-
-        alerts = cursor.fetchall()
-
-        connection.close()
-
-        return alerts
-
-    # ======================================================
-    # CLOSE ALERT
-    # ======================================================
+        with self.connect() as connection:
+            return connection.execute("""
+                SELECT *
+                FROM alerts
+                ORDER BY id DESC
+            """).fetchall()
 
     def close_alert(self, alert_id):
-
-        connection = self.connect()
-
-        cursor = connection.cursor()
-
-        cursor.execute("""
-            UPDATE alerts
-            SET status = ?
-            WHERE id = ?
-        """, (
-            "Resolved",
-            alert_id
-        ))
-
-        connection.commit()
-
-        connection.close()
+        with self.connect() as connection:
+            cursor = connection.execute("""
+                UPDATE alerts
+                SET status = ?
+                WHERE id = ?
+            """, ("Resolved", alert_id))
+            return cursor.rowcount > 0
 
 
 # ==========================================================
@@ -411,52 +369,8 @@ class Database:
 # ==========================================================
 
 if __name__ == "__main__":
-
-    print()
-    print("=" * 60)
-    print("       ROGUE Wi-Fi DETECTION SYSTEM")
-    print("              Database Test")
-    print("=" * 60)
-    print()
-
     database = Database()
-
-    print(
-        "Database created successfully."
-    )
-
-    print()
-
-    print(
-        "Database location:"
-    )
-
-    print(
-        database.database_path
-    )
-
-    print()
-
-    print(
-        "Tables created:"
-    )
-
-    print(
-        "1. trusted_networks"
-    )
-
-    print(
-        "2. detected_aps"
-    )
-
-    print(
-        "3. alerts"
-    )
-
-    print()
-
-    print(
-        "SQLite database is ready."
-    )
-
-    print("=" * 60)
+    print("Database created successfully.")
+    print(f"Database location: {database.database_path}")
+    print("Tables ready: trusted_networks, detected_aps, alerts")
+    print(f"Unique detected AP records: {database.get_detected_ap_count()}")
