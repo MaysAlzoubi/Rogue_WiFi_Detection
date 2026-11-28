@@ -1,7 +1,10 @@
 import qtawesome as qta
 import csv
+import re
+from pathlib import Path
 from PySide6.QtCore import Qt, QSettings, QTimer, QDateTime, QSize, QThread, Signal
-from PySide6.QtGui import QColor, QFont
+from shiboken6 import isValid as is_qt_object_valid
+from PySide6.QtGui import QColor, QFont, QPixmap
 from PySide6.QtWidgets import (
     QWidget,
     QLabel,
@@ -15,7 +18,9 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QDialog,
     QLineEdit,
+    QTextEdit,
     QFormLayout,
+    QGridLayout,
     QHeaderView,
     QApplication,
     QMenu,
@@ -23,6 +28,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QScrollArea,
     QProgressBar,
+    QSizePolicy,
     QFileDialog,
 )
 from database import Database
@@ -58,6 +64,27 @@ class DashboardWindow(QWidget):
             app_font = QFont("Segoe UI")
             app_font.setPointSize(10)
             app.setFont(app_font)
+
+            # Apply to every combo box in every page and dialog. Hiding the
+            # native drop-down subcontrol removes the heavy arrow/button area;
+            # the combo remains fully usable by clicking anywhere on it.
+            subtle_combo_style = """
+                QComboBox {
+                    padding-right: 9px;
+                }
+                QComboBox::drop-down {
+                    width: 0px;
+                    border: none;
+                    background: transparent;
+                }
+                QComboBox::down-arrow {
+                    image: none;
+                    width: 0px;
+                    height: 0px;
+                    border: none;
+                }
+            """
+            app.setStyleSheet(app.styleSheet() + "\\n" + subtle_combo_style)
 
         self.database = Database()
         self.engine = DetectionEngine()
@@ -96,6 +123,7 @@ class DashboardWindow(QWidget):
         # SIDEBAR
         # ==================================================
         sidebar = QFrame()
+        self.sidebar = sidebar
         sidebar.setFixedWidth(230)
         sidebar.setStyleSheet("""
             QFrame {
@@ -112,11 +140,35 @@ class DashboardWindow(QWidget):
         )
         sidebar_layout.setSpacing(8)
         # --------------------------------------------------
-        # SYSTEM TITLE
+        # PROJECT LOGO AND SYSTEM TITLE
         # --------------------------------------------------
+        logo_label = QLabel()
+        logo_label.setAlignment(Qt.AlignCenter)
+        logo_label.setFixedHeight(82)
+        logo_label.setStyleSheet(
+            "background:transparent;border:none;"
+        )
+        logo_path = Path(__file__).resolve().parent / "logo.png"
+        logo_pixmap = QPixmap(str(logo_path))
+        if not logo_pixmap.isNull():
+            logo_label.setPixmap(
+                logo_pixmap.scaled(
+                    76,
+                    76,
+                    Qt.KeepAspectRatio,
+                    Qt.SmoothTransformation
+                )
+            )
+        else:
+            logo_label.setToolTip(
+                "Project logo not found: logo.png"
+            )
+        sidebar_layout.addWidget(logo_label)
+
         system_title = QLabel(
             "ROGUE WI-FI"
         )
+        system_title.setAlignment(Qt.AlignCenter)
         system_title.setStyleSheet("""
             QLabel {
                 color: #19D7FF;
@@ -129,6 +181,7 @@ class DashboardWindow(QWidget):
         system_subtitle = QLabel(
             "Detection System"
         )
+        system_subtitle.setAlignment(Qt.AlignCenter)
         system_subtitle.setStyleSheet("""
             QLabel {
                 color: #FFFFFF;
@@ -270,6 +323,27 @@ class DashboardWindow(QWidget):
         topbar_layout.setContentsMargins(18, 7, 16, 7)
         topbar_layout.setSpacing(16)
 
+        # Sidebar toggle remains visible even when the sidebar is hidden.
+        self.sidebar_toggle_button = QPushButton()
+        self.sidebar_toggle_button.setFixedSize(38, 38)
+        self.sidebar_toggle_button.setCursor(Qt.PointingHandCursor)
+        self.sidebar_toggle_button.setIcon(qta.icon("fa5s.bars", color="#D7E7F5"))
+        self.sidebar_toggle_button.setIconSize(QSize(18, 18))
+        self.sidebar_toggle_button.setToolTip("Hide / show navigation sidebar")
+        self.sidebar_toggle_button.setStyleSheet("""
+            QPushButton {
+                background: transparent;
+                border: 1px solid transparent;
+                border-radius: 8px;
+            }
+            QPushButton:hover {
+                background: #103454;
+                border: 1px solid #1B5A82;
+            }
+        """)
+        self.sidebar_toggle_button.clicked.connect(self.toggle_sidebar)
+        topbar_layout.addWidget(self.sidebar_toggle_button)
+
         # Global-looking search field, matching the reference layout.
         self.topbar_search = QLineEdit()
         self.topbar_search.setPlaceholderText(
@@ -299,6 +373,29 @@ class DashboardWindow(QWidget):
         self.topbar_search.textChanged.connect(self.handle_topbar_search)
         topbar_layout.addWidget(self.topbar_search)
         topbar_layout.addStretch(1)
+
+        # Global AI Security Assistant entry point (UI preview only).
+        self.ai_assistant_button = QPushButton("  AI Assistant")
+        self.ai_assistant_button.setIcon(qta.icon("fa5s.robot", color="#19D7FF"))
+        self.ai_assistant_button.setIconSize(QSize(17, 17))
+        self.ai_assistant_button.setCursor(Qt.PointingHandCursor)
+        self.ai_assistant_button.setMinimumHeight(38)
+        self.ai_assistant_button.setStyleSheet("""
+            QPushButton {
+                color: #DDF8FF;
+                background: #0A2945;
+                border: 1px solid #14749A;
+                border-radius: 9px;
+                padding: 7px 12px;
+                font-weight: 700;
+            }
+            QPushButton:hover {
+                background: #0D3A5C;
+                border: 1px solid #19D7FF;
+            }
+        """)
+        self.ai_assistant_button.clicked.connect(self.toggle_ai_assistant)
+        topbar_layout.addWidget(self.ai_assistant_button)
 
         # Notification bell and unread badge.
         notification_wrap = QWidget()
@@ -541,9 +638,18 @@ class DashboardWindow(QWidget):
             self.settings_page
         )
         self.set_active_nav_button(self.dashboard_button)
-        content_layout.addWidget(
-            self.pages
-        )
+
+        # The assistant is a shared side panel beside the stacked pages, so it
+        # remains available while navigating between all six application pages.
+        workspace_layout = QHBoxLayout()
+        workspace_layout.setContentsMargins(0, 0, 0, 0)
+        workspace_layout.setSpacing(14)
+        workspace_layout.addWidget(self.pages, 1)
+        self.ai_panel = self.create_ai_assistant_panel()
+        self.ai_panel.hide()
+        workspace_layout.addWidget(self.ai_panel)
+        content_layout.addLayout(workspace_layout, 1)
+
         main_layout.addWidget(
             content
         )
@@ -591,12 +697,51 @@ class DashboardWindow(QWidget):
     # ======================================================
     # TOP BAR ACTIONS
     # ======================================================
+    def toggle_sidebar(self):
+        """Hide or restore the left navigation panel."""
+        is_visible = self.sidebar.isVisible()
+        self.sidebar.setVisible(not is_visible)
+        if not is_visible:
+            self.sidebar.setFixedWidth(230)
+            self.sidebar_toggle_button.setToolTip("Hide navigation sidebar")
+        else:
+            self.sidebar_toggle_button.setToolTip("Show navigation sidebar")
+
     def update_topbar_clock(self):
+        """Update the clock only while its QLabel is still a live Qt object."""
+        timer = getattr(self, "topbar_clock_timer", None)
+        clock_label = getattr(self, "topbar_datetime", None)
+
+        # Qt may already have deleted the label while a timer event is queued.
+        if clock_label is None or not is_qt_object_valid(clock_label):
+            if timer is not None and is_qt_object_valid(timer):
+                timer.stop()
+            return
+
         now = QDateTime.currentDateTime()
-        self.topbar_datetime.setText(
-            now.toString("dddd, MMM d, yyyy") + "\n" +
-            now.toString("hh:mm AP")
-        )
+        try:
+            clock_label.setText(
+                now.toString("dddd, MMM d, yyyy") + "\n" +
+                now.toString("hh:mm AP")
+            )
+        except RuntimeError:
+            # Stop any pending updates if the underlying C++ QLabel was deleted.
+            if timer is not None and is_qt_object_valid(timer):
+                timer.stop()
+
+    def closeEvent(self, event):
+        """Stop UI timers before the dashboard widgets are destroyed."""
+        for timer_name in ("topbar_clock_timer", "auto_scan_timer"):
+            timer = getattr(self, timer_name, None)
+            if timer is not None and is_qt_object_valid(timer):
+                timer.stop()
+
+        worker = getattr(self, "scan_worker", None)
+        if worker is not None and worker.isRunning():
+            worker.quit()
+            worker.wait(1500)
+
+        super().closeEvent(event)
 
     def handle_topbar_search(self, text):
         """Forward the top-bar search text to the Wi-Fi Scan page filter."""
@@ -679,6 +824,8 @@ class DashboardWindow(QWidget):
         # Stop background scanning before leaving the dashboard.
         if hasattr(self, "auto_scan_timer"):
             self.auto_scan_timer.stop()
+        if hasattr(self, "topbar_clock_timer") and is_qt_object_valid(self.topbar_clock_timer):
+            self.topbar_clock_timer.stop()
         try:
             # Import here to avoid a circular import during startup.
             from login.window import LoginWindow
@@ -789,6 +936,7 @@ class DashboardWindow(QWidget):
         self.header_title.setText(
             title
         )
+        self.update_ai_suggestions(index)
         # The Wi-Fi Scan page has its own larger heading, so hide the
         # shared content heading there to avoid duplicate titles.
         self.header_title.setVisible(index != 1)
@@ -1524,12 +1672,71 @@ class DashboardWindow(QWidget):
         self.scan_prev_button.setEnabled(self.scan_current_page > 0)
         self.scan_next_button.setEnabled((self.scan_current_page + 1) * self.scan_page_size < total)
 
-    def show_scan_network_details(self, network):
+    def show_details_dialog(self, window_title, fields, note_title=None, note_text=None):
+        """Show network and alert details in the standard navy project dialog."""
         dialog = QDialog(self)
-        dialog.setWindowTitle("Access Point Details")
-        dialog.setMinimumWidth(390)
-        dialog.setStyleSheet("QDialog{background:#061529;color:#D7E7F5;} QLabel{color:#D7E7F5;background:transparent;} QPushButton{background:#087ED8;color:white;border:1px solid #19D7FF;border-radius:6px;padding:7px 14px;}")
-        dialog_layout = QVBoxLayout(dialog)
+        dialog.setWindowTitle(window_title)
+        dialog.setMinimumWidth(570)
+        dialog.setStyleSheet("""
+            QDialog {
+                background-color: #061529;
+                color: #D7E7F5;
+            }
+            QLabel {
+                background: transparent;
+                color: #D7E7F5;
+                border: none;
+                font-family: "Segoe UI";
+                font-size: 11pt;
+            }
+            QPushButton {
+                background-color: #087ED8;
+                color: #FFFFFF;
+                border: 1px solid #19D7FF;
+                border-radius: 7px;
+                padding: 8px 14px;
+                font-family: "Segoe UI";
+                font-size: 11pt;
+            }
+            QPushButton:hover {
+                background-color: #0A9AE8;
+            }
+        """)
+
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(17, 16, 17, 16)
+        layout.setSpacing(9)
+
+        for label_text, value in fields:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            label = QLabel(f"{label_text}:")
+            label.setStyleSheet("color:#19D7FF;font-weight:700;background:transparent;")
+            label.setMinimumWidth(142)
+            value_label = QLabel(str(value if value not in (None, "") else "—"))
+            value_label.setWordWrap(True)
+            value_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            row.addWidget(label, 0, Qt.AlignTop)
+            row.addWidget(value_label, 1)
+            layout.addLayout(row)
+
+        if note_title and note_text:
+            layout.addSpacing(5)
+            note_heading = QLabel(note_title + ":")
+            note_heading.setStyleSheet("color:#19D7FF;font-weight:700;background:transparent;")
+            layout.addWidget(note_heading)
+            note_label = QLabel(note_text)
+            note_label.setWordWrap(True)
+            note_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            layout.addWidget(note_label)
+
+        close_button = QPushButton("Close")
+        close_button.setMinimumHeight(51)
+        close_button.clicked.connect(dialog.accept)
+        layout.addWidget(close_button)
+        dialog.exec()
+
+    def show_scan_network_details(self, network):
         details = [
             ("SSID", network.get("ssid", "Hidden network")),
             ("BSSID", network.get("bssid", "—")),
@@ -1539,19 +1746,7 @@ class DashboardWindow(QWidget):
             ("Status", network.get("status", "Unknown")),
             ("Last Seen", network.get("last_seen", getattr(self, "last_scan_time", "—"))),
         ]
-        for label, value in details:
-            line = QHBoxLayout()
-            name = QLabel(f"{label}:")
-            name.setStyleSheet("color:#19D7FF;font-weight:bold;")
-            value_label = QLabel(str(value))
-            value_label.setWordWrap(True)
-            line.addWidget(name)
-            line.addWidget(value_label, 1)
-            dialog_layout.addLayout(line)
-        close_button = QPushButton("Close")
-        close_button.clicked.connect(dialog.accept)
-        dialog_layout.addWidget(close_button)
-        dialog.exec()
+        self.show_details_dialog("Access Point Details", details)
 
     # ======================================================
     # DETECTED AP PAGE
@@ -1812,171 +2007,787 @@ class DashboardWindow(QWidget):
     # TRUSTED NETWORK PAGE
     # ======================================================
     def create_trusted_page(self):
+        # Scroll the complete page vertically, not just the table.
         page = QWidget()
-        layout = QVBoxLayout(
-            page
-        )
-        add_button = QPushButton(
-            "＋  Add Trusted Network"
-        )
-        add_button.setMinimumHeight(
-            45
-        )
-        add_button.setStyleSheet("""
-            QPushButton {
-                background-color: #087ED8;
-                color: white;
-                border: 1px solid #19D7FF;
-                border-radius: 8px;
-                font-weight: bold;
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        page_layout.setSpacing(0)
+
+        page_scroll = QScrollArea()
+        page_scroll.setWidgetResizable(True)
+        page_scroll.setFrameShape(QFrame.NoFrame)
+        page_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        page_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        page_scroll.setStyleSheet("""
+            QScrollArea { background: transparent; border: none; }
+            QScrollBar:vertical {
+                background: #041326; width: 11px; margin: 2px;
+                border-radius: 5px;
             }
-            QPushButton:hover {
-                background-color: #0A9AE8;
+            QScrollBar::handle:vertical {
+                background: #17618A; min-height: 35px; border-radius: 5px;
             }
-            QPushButton:pressed {
-                background-color: #0569B5;
+            QScrollBar::handle:vertical:hover { background: #159BD0; }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height: 0px;
             }
         """)
-        add_button.clicked.connect(
-            self.add_trusted_network
-        )
-        layout.addWidget(
-            add_button
-        )
-        self.trusted_table = self.create_table(
-            [
-                "SSID",
-                "BSSID",
-                "Description",
-                "Added At"
-            ]
-        )
-        layout.addWidget(
-            self.trusted_table
-        )
+
+        page_content = QWidget()
+        page_content.setMinimumWidth(0)
+        outer = QVBoxLayout(page_content)
+        outer.setContentsMargins(18, 12, 18, 20)
+        outer.setSpacing(16)
+
+        page_scroll.setWidget(page_content)
+        page_layout.addWidget(page_scroll)
+
+        # -------------------- Summary cards --------------------
+        stats_row = QHBoxLayout()
+        stats_row.setSpacing(14)
+        self.trusted_stat_labels = {}
+
+        def make_stat(title, key, icon, accent):
+            card = QFrame()
+            card.setMinimumHeight(82)
+            card.setStyleSheet(
+                f"QFrame{{background:#071D33;border:1px solid {accent};border-radius:12px;}}"
+            )
+            layout = QHBoxLayout(card)
+            layout.setContentsMargins(16, 10, 16, 10)
+            icon_label = QLabel()
+            icon_label.setFixedSize(48, 48)
+            icon_label.setAlignment(Qt.AlignCenter)
+            icon_label.setPixmap(qta.icon(icon, color=accent).pixmap(QSize(25, 25)))
+            icon_label.setStyleSheet(
+                "QLabel{background:#0B3852;border:none;border-radius:24px;}"
+            )
+            text_col = QVBoxLayout()
+            number = QLabel("0")
+            number.setStyleSheet("color:#FFFFFF;font-size:23px;font-weight:700;border:none;background:transparent;")
+            caption = QLabel(title)
+            caption.setStyleSheet("color:#C6D9E8;font-size:11px;border:none;background:transparent;")
+            text_col.addWidget(number)
+            text_col.addWidget(caption)
+            layout.addWidget(icon_label)
+            layout.addLayout(text_col)
+            layout.addStretch()
+            self.trusted_stat_labels[key] = number
+            return card
+
+        stats_row.addWidget(make_stat("Authorized Access Points", "total", "fa5s.shield-alt", "#00CFA8"), 1)
+        stats_row.addWidget(make_stat("Home Networks", "home", "fa5s.home", "#168FE0"), 1)
+        stats_row.addWidget(make_stat("Office Networks", "office", "fa5s.building", "#168FE0"), 1)
+        outer.addLayout(stats_row)
+
+        # -------------------- Registration and information --------------------
+        top = QHBoxLayout()
+        top.setSpacing(14)
+
+        form_card = QFrame()
+        form_card.setMinimumHeight(310)
+        form_card.setStyleSheet("QFrame{background:#071B30;border:1px solid #155078;border-radius:12px;}")
+        form_layout = QVBoxLayout(form_card)
+        form_layout.setContentsMargins(18, 14, 18, 14)
+        form_layout.setSpacing(9)
+
+        form_title = QLabel("＋  Add New Trusted Network")
+        form_title.setStyleSheet("color:#FFFFFF;font-size:16px;font-weight:700;border:none;background:transparent;")
+        form_hint = QLabel("Register an authorized access point (AP) to the trusted list.")
+        form_hint.setStyleSheet("color:#8CAFC9;border:none;background:transparent;font-size:11px;")
+        form_layout.addWidget(form_title)
+        form_layout.addWidget(form_hint)
+
+        fields = QGridLayout()
+        fields.setHorizontalSpacing(14)
+        fields.setVerticalSpacing(8)
+        fields.setColumnStretch(0, 1)
+        fields.setColumnStretch(1, 1)
+
+        label_style = "color:#D6E8F5;font-size:11px;border:none;background:transparent;"
+        input_style = ("QLineEdit,QComboBox{background:#061529;color:#EAF5FF;border:1px solid #174365;"
+                       "border-radius:6px;padding:7px;min-height:20px;} "
+                       "QLineEdit:focus,QComboBox:focus{border:1px solid #19D7FF;} "
+                       "QComboBox QAbstractItemView{background:#071B30;color:#EAF5FF;selection-background-color:#087ED8;}")
+
+        self.trusted_ssid_input = QLineEdit()
+        self.trusted_ssid_input.setPlaceholderText("e.g., Office Wi-Fi")
+        self.trusted_bssid_input = QLineEdit()
+        self.trusted_bssid_input.setPlaceholderText("e.g., F4:91:1E:35:84:00")
+        self.trusted_type_input = QComboBox()
+        self.trusted_type_input.addItems(["Home", "Office", "Public", "Other"])
+        self.trusted_reason_input = QLineEdit()
+        self.trusted_reason_input.setPlaceholderText("e.g., Main office access point")
+        self.trusted_description_input = QLineEdit()
+        self.trusted_description_input.setPlaceholderText("Optional notes")
+
+        fields_data = [
+            (0, 0, "SSID (Network Name)", self.trusted_ssid_input),
+            (0, 1, "BSSID (MAC Address)", self.trusted_bssid_input),
+            (2, 0, "Network Type", self.trusted_type_input),
+            (2, 1, "Reason for Approval", self.trusted_reason_input),
+        ]
+        for row, col, caption, widget in fields_data:
+            label = QLabel(caption)
+            label.setStyleSheet(label_style)
+            widget.setMinimumHeight(38)
+            widget.setStyleSheet(input_style)
+            fields.addWidget(label, row, col)
+            fields.addWidget(widget, row + 1, col)
+
+        desc_label = QLabel("Description (Optional)")
+        desc_label.setStyleSheet(label_style)
+        self.trusted_description_input.setMinimumHeight(38)
+        self.trusted_description_input.setStyleSheet(input_style)
+        fields.addWidget(desc_label, 4, 0, 1, 2)
+        fields.addWidget(self.trusted_description_input, 5, 0, 1, 2)
+        form_layout.addLayout(fields)
+
+        self.trusted_add_button = QPushButton("＋  Add to Trusted List")
+        self.trusted_add_button.setMinimumHeight(42)
+        self.trusted_add_button.setCursor(Qt.PointingHandCursor)
+        self.trusted_add_button.setStyleSheet("QPushButton{background:#078ED8;color:white;border:1px solid #19D7FF;border-radius:7px;font-weight:bold;padding:8px;} QPushButton:hover{background:#0AA4E8;}")
+        self.trusted_add_button.clicked.connect(self.add_trusted_from_form)
+        form_layout.addWidget(self.trusted_add_button)
+        top.addWidget(form_card, 3)
+
+        # Selected network details card
+        info_card = QFrame()
+        info_card.setMinimumHeight(310)
+        info_card.setStyleSheet("QFrame{background:#071B30;border:1px solid #087EAA;border-radius:12px;}")
+        info_layout = QVBoxLayout(info_card)
+        info_layout.setContentsMargins(18, 14, 18, 14)
+        info_layout.setSpacing(7)
+        info_title = QLabel("ⓘ  Network Information")
+        info_title.setStyleSheet("color:#FFFFFF;font-size:16px;font-weight:700;border:none;background:transparent;")
+        info_sub = QLabel("Select a network from the table to view its details.")
+        info_sub.setStyleSheet("color:#8CAFC9;border:none;background:transparent;font-size:11px;")
+        info_layout.addWidget(info_title)
+        info_layout.addWidget(info_sub)
+        info_layout.setSpacing(9)
+        self.trusted_info_labels = {}
+        for key, caption in (("ssid", "SSID"), ("bssid", "BSSID"), ("network_type", "Network Type"), ("approval_reason", "Reason for Approval"), ("description", "Description"), ("added_at", "Added At"), ("updated_at", "Last Updated")):
+            line = QHBoxLayout()
+            line.setSpacing(12)
+            line.setContentsMargins(0, 3, 0, 3)
+            name = QLabel(caption)
+            name.setFixedWidth(118)
+            name.setStyleSheet("color:#A9C5DA;border:none;background:transparent;font-size:11px;")
+            value = QLabel("—")
+            value.setWordWrap(True)
+            value.setMinimumHeight(22)
+            value.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            value.setStyleSheet("color:#FFFFFF;border:none;background:transparent;font-size:11px;padding:2px 0;")
+            line.addWidget(name)
+            line.addWidget(value, 1)
+            info_layout.addLayout(line)
+            self.trusted_info_labels[key] = value
+
+        action_row = QHBoxLayout()
+        self.trusted_edit_button = QPushButton("✎  Edit Selected")
+        self.trusted_remove_button = QPushButton("▤  Remove Selected")
+        for button in (self.trusted_edit_button, self.trusted_remove_button):
+            button.setEnabled(False)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setStyleSheet("QPushButton{background:#0A2A45;color:#D9F3FF;border:1px solid #17608A;border-radius:6px;padding:7px;font-weight:bold;font-size:10px;} QPushButton:hover{background:#10446A;}")
+        self.trusted_edit_button.clicked.connect(self.edit_selected_trusted)
+        self.trusted_remove_button.clicked.connect(self.remove_selected_trusted)
+        action_row.addWidget(self.trusted_edit_button)
+        action_row.addWidget(self.trusted_remove_button)
+        info_layout.addLayout(action_row)
+        top.addWidget(info_card, 2)
+        outer.addLayout(top)
+
+        # -------------------- Authorized AP table --------------------
+        table_header = QHBoxLayout()
+        table_heading = QLabel("☷  Authorized Access Points")
+        table_heading.setStyleSheet("color:#FFFFFF;font-size:16px;font-weight:700;background:transparent;")
+        table_header.addWidget(table_heading)
+        table_header.addStretch()
+        self.trusted_import_button = QPushButton("⇩  Import CSV")
+        self.trusted_export_button = QPushButton("⇧  Export CSV")
+        for button in (self.trusted_import_button, self.trusted_export_button):
+            button.setCursor(Qt.PointingHandCursor)
+            button.setStyleSheet("QPushButton{background:#08243D;color:#C9EFFF;border:1px solid #17608A;border-radius:7px;padding:7px 12px;font-weight:bold;} QPushButton:hover{background:#10446A;}")
+        self.trusted_import_button.clicked.connect(self.import_trusted_csv)
+        self.trusted_export_button.clicked.connect(self.export_trusted_csv)
+        table_header.addWidget(self.trusted_import_button)
+        table_header.addWidget(self.trusted_export_button)
+        outer.addLayout(table_header)
+
+        self.trusted_table = self.create_table(["SSID", "BSSID", "Network Type", "Description", "Added At"])
+        self.trusted_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.trusted_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.trusted_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.trusted_table.setAlternatingRowColors(True)
+        self.trusted_table.setMinimumHeight(280)
+        self.trusted_table.setMaximumHeight(16777215)
+        self.trusted_table.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.trusted_table.verticalHeader().setDefaultSectionSize(42)
+        self.trusted_table.itemSelectionChanged.connect(self.show_selected_trusted_details)
+        self.trusted_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        outer.addWidget(self.trusted_table, 0)
         return page
+
+    def import_trusted_csv(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Import Trusted Networks", "", "CSV Files (*.csv)")
+        if not path:
+            return
+        added = 0
+        skipped = 0
+        try:
+            with open(path, "r", newline="", encoding="utf-8-sig") as file:
+                reader = csv.DictReader(file)
+                for row in reader:
+                    ssid = (row.get("SSID") or row.get("ssid") or "").strip()
+                    bssid = (row.get("BSSID") or row.get("bssid") or "").strip()
+                    network_type = (row.get("Network Type") or row.get("network_type") or "Other").strip()
+                    description = (row.get("Description") or row.get("description") or "").strip()
+                    reason = (row.get("Reason for Approval") or row.get("approval_reason") or "").strip()
+                    if ssid and re.fullmatch(r"[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}", bssid):
+                        if self.database.add_trusted_network(ssid, bssid, description, network_type, reason):
+                            added += 1
+                        else:
+                            skipped += 1
+                    else:
+                        skipped += 1
+            self.refresh_trusted()
+            self.refresh_dashboard()
+            QMessageBox.information(self, "Import Complete", f"Added: {added}\nSkipped: {skipped}")
+        except Exception as error:
+            QMessageBox.critical(self, "Import Failed", str(error))
+
+    def export_trusted_csv(self):
+        path, _ = QFileDialog.getSaveFileName(self, "Export Trusted Networks", "trusted_networks.csv", "CSV Files (*.csv)")
+        if not path:
+            return
+        try:
+            rows = self.database.get_trusted_networks()
+            with open(path, "w", newline="", encoding="utf-8-sig") as file:
+                writer = csv.writer(file)
+                writer.writerow(["SSID", "BSSID", "Network Type", "Reason for Approval", "Description", "Added At", "Last Updated"])
+                for network in rows:
+                    writer.writerow([network["ssid"], network["bssid"], network["network_type"], network["approval_reason"], network["description"], network["added_at"], network["updated_at"]])
+            QMessageBox.information(self, "Export Complete", f"Exported {len(rows)} trusted networks.")
+        except Exception as error:
+            QMessageBox.critical(self, "Export Failed", str(error))
+
+    def add_trusted_from_form(self):
+        ssid = self.trusted_ssid_input.text().strip()
+        bssid = self.trusted_bssid_input.text().strip()
+        network_type = self.trusted_type_input.currentText()
+        reason = self.trusted_reason_input.text().strip()
+        description = self.trusted_description_input.text().strip()
+        if not ssid or not bssid:
+            QMessageBox.warning(self, "Missing Information", "Please enter both SSID and BSSID.")
+            return
+        if not re.fullmatch(r"[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}", bssid):
+            QMessageBox.warning(self, "Invalid BSSID", "Enter a valid MAC/BSSID, for example AA:BB:CC:11:22:33.")
+            return
+        if not self.database.add_trusted_network(ssid, bssid, description, network_type, reason):
+            QMessageBox.warning(self, "Network Exists", "This BSSID is already in the trusted list.")
+            return
+        for widget in (self.trusted_ssid_input, self.trusted_bssid_input, self.trusted_reason_input, self.trusted_description_input):
+            widget.clear()
+        self.trusted_type_input.setCurrentIndex(0)
+        self.refresh_trusted()
+        self.refresh_dashboard()
+        QMessageBox.information(self, "Network Added", "Trusted network added successfully.")
+
+    def show_selected_trusted_details(self):
+        row = self.trusted_table.currentRow()
+        if row < 0:
+            self.trusted_edit_button.setEnabled(False)
+            self.trusted_remove_button.setEnabled(False)
+            return
+        network_id_item = self.trusted_table.item(row, 0)
+        network_id = network_id_item.data(Qt.UserRole) if network_id_item else None
+        if network_id is None:
+            return
+        network = self.database.get_trusted_network_by_id(network_id)
+        if not network:
+            return
+        for key in self.trusted_info_labels:
+            raw_value = network[key]
+            display_value = str(raw_value or "—")
+            if key in ("added_at", "updated_at") and raw_value:
+                # Separate date and time visually to prevent the two rows
+                # from looking cramped in the information panel.
+                display_value = str(raw_value).replace("T", "   ")
+            self.trusted_info_labels[key].setText(display_value)
+        self.trusted_edit_button.setEnabled(True)
+        self.trusted_remove_button.setEnabled(True)
+
+    def edit_selected_trusted(self):
+        row = self.trusted_table.currentRow()
+        if row < 0:
+            return
+        item = self.trusted_table.item(row, 0)
+        network_id = item.data(Qt.UserRole) if item else None
+        network = self.database.get_trusted_network_by_id(network_id) if network_id else None
+        if not network:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Edit Trusted Network")
+        dialog.setMinimumWidth(420)
+        dialog.setStyleSheet("QDialog{background:#061529;color:#FFFFFF;} QLabel{color:#D7E7F5;} QLineEdit,QComboBox{background:#07182D;color:#FFFFFF;border:1px solid #245273;border-radius:6px;padding:8px;} QPushButton{background:#087ED8;color:white;border:1px solid #19D7FF;border-radius:7px;padding:9px;font-weight:bold;}")
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        ssid = QLineEdit(network["ssid"])
+        bssid = QLineEdit(network["bssid"])
+        kind = QComboBox(); kind.addItems(["Home", "Office", "Public", "Other"]); kind.setCurrentText(network["network_type"] or "Other")
+        reason = QLineEdit(network["approval_reason"] or "")
+        description = QLineEdit(network["description"] or "")
+        for label, widget in (("SSID:", ssid), ("BSSID:", bssid), ("Network Type:", kind), ("Reason for Approval:", reason), ("Description:", description)):
+            form.addRow(label, widget)
+        layout.addLayout(form)
+        save = QPushButton("Save Changes")
+        save.clicked.connect(lambda: self._save_trusted_edit(dialog, network_id, ssid.text(), bssid.text(), kind.currentText(), reason.text(), description.text()))
+        layout.addWidget(save)
+        dialog.exec()
+
+    def _save_trusted_edit(self, dialog, network_id, ssid, bssid, network_type, reason, description):
+        if not ssid.strip() or not re.fullmatch(r"[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}", bssid.strip()):
+            QMessageBox.warning(self, "Invalid Information", "Enter a network name and a valid BSSID.")
+            return
+        success = self.database.update_trusted_network(network_id, ssid, bssid, description, network_type, reason)
+        if not success:
+            QMessageBox.warning(self, "Update Failed", "The BSSID may already belong to another trusted network.")
+            return
+        dialog.accept()
+        self.refresh_trusted()
+        self.refresh_dashboard()
+
+    def remove_selected_trusted(self):
+        row = self.trusted_table.currentRow()
+        if row < 0:
+            return
+        item = self.trusted_table.item(row, 0)
+        network_id = item.data(Qt.UserRole) if item else None
+        network = self.database.get_trusted_network_by_id(network_id) if network_id else None
+        if not network:
+            return
+        answer = QMessageBox.question(self, "Remove Trusted Network", f"Remove {network['ssid']} from the trusted list?\nIt may be classified as suspicious in the next scan.", QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        if self.database.remove_trusted_network(network["bssid"]):
+            self.refresh_trusted()
+            self.refresh_dashboard()
+
     # ======================================================
     # ALERT PAGE
     # ======================================================
     def create_alerts_page(self):
         page = QWidget()
-        layout = QVBoxLayout(
-            page
-        )
+        page.setStyleSheet("background-color:#020B18;")
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        page_layout.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setStyleSheet("""
+            QScrollArea { background:#020B18; border:none; }
+            QScrollBar:vertical { background:#061529; width:10px; margin:2px; }
+            QScrollBar::handle:vertical { background:#245273; min-height:28px; border-radius:5px; }
+            QScrollBar::handle:vertical:hover { background:#19D7FF; }
+        """)
+
+        content = QWidget()
+        content.setStyleSheet("background:#020B18;")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(8, 5, 8, 12)
+        layout.setSpacing(10)
+
+        # Keep only the shared page heading: "Security Alerts".
+        # Do not add a second in-page "Alerts" heading or icon row.
+
+        # Summary cards start immediately below the shared heading.
+        cards = QHBoxLayout()
+        cards.setSpacing(10)
+        self.alert_total_card = self.create_alert_stat_card("Total Alerts", "0", "Suspicious networks detected", "#FF5570", "fa5s.exclamation-triangle")
+        self.alert_new_card = self.create_alert_stat_card("New Alerts", "0", "Require immediate review", "#FF5570", "fa5s.exclamation-circle")
+        self.alert_review_card = self.create_alert_stat_card("Under Review", "0", "Being investigated", "#E7BD28", "fa5s.hourglass-half")
+        self.alert_resolved_card = self.create_alert_stat_card("Resolved", "0", "No further action required", "#21D6A0", "fa5s.check-circle")
+        for card in (self.alert_total_card, self.alert_new_card, self.alert_review_card, self.alert_resolved_card):
+            cards.addWidget(card)
+        layout.addLayout(cards)
+
+        # Alerts table panel
+        table_panel = QFrame()
+        table_panel.setObjectName("alertsTablePanel")
+        table_panel.setStyleSheet("""
+            QFrame#alertsTablePanel { background:#04152B; border:1px solid #145078; border-radius:11px; }
+        """)
+        table_layout = QVBoxLayout(table_panel)
+        table_layout.setContentsMargins(10, 9, 10, 8)
+        table_layout.setSpacing(8)
+
+        toolbar = QHBoxLayout()
+        section_icon = QLabel()
+        section_icon.setPixmap(qta.icon("fa5s.list", color="#19D7FF").pixmap(18, 18))
+        toolbar.addWidget(section_icon)
+        section_title = QLabel("Recent Alerts")
+        section_title.setStyleSheet("color:#EAF4FF;font-size:13px;font-weight:800;background:transparent;border:none;")
+        toolbar.addWidget(section_title)
+        toolbar.addStretch()
+
+        self.alert_status_filter = QComboBox()
+        self.alert_status_filter.addItems(["All Statuses", "New", "Under Review", "Resolved"])
+        self.alert_status_filter.setMinimumWidth(112)
+        self.alert_date_filter = QComboBox()
+        self.alert_date_filter.addItems(["All Time", "Last 7 Days", "Last 30 Days"])
+        self.alert_date_filter.setMinimumWidth(112)
+        self.alert_search = QLineEdit()
+        self.alert_search.setPlaceholderText("Search alerts...")
+        self.alert_search.setClearButtonEnabled(True)
+        self.alert_search.setMinimumWidth(165)
+        self.alert_search.setMaximumWidth(220)
+        for control in (self.alert_status_filter, self.alert_date_filter):
+            control.setMinimumHeight(31)
+            control.setStyleSheet("QComboBox{background:#071B34;color:#D7E7F5;border:1px solid #245273;border-radius:6px;padding:4px 7px;} QComboBox QAbstractItemView{background:#071B34;color:#D7E7F5;selection-background-color:#0C4267;}")
+            control.currentTextChanged.connect(self.apply_alert_filters)
+            toolbar.addWidget(control)
+        self.alert_search.setMinimumHeight(31)
+        self.alert_search.setStyleSheet("QLineEdit{background:#071B34;color:#EAF4FF;border:1px solid #245273;border-radius:15px;padding:5px 10px;} QLineEdit:focus{border:1px solid #19D7FF;}")
+        self.alert_search.textChanged.connect(self.apply_alert_filters)
+        toolbar.addWidget(self.alert_search)
+        table_layout.addLayout(toolbar)
+
         self.alerts_table = self.create_table(
-            [
-                "SSID",
-                "BSSID",
-                "Signal",
-                "Type",
-                "Status",
-                "Created"
-            ]
+            ["#", "SSID", "BSSID (MAC Address)", "Signal", "Type", "Risk Level", "Detected At", "Status", "Action"]
         )
-        layout.addWidget(
-            self.alerts_table
-        )
+        self.alerts_table.setMinimumHeight(220)
+        self.alerts_table.setMaximumHeight(260)
+        self.alerts_table.verticalHeader().setDefaultSectionSize(34)
+        header = self.alerts_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Stretch)
+        for col, width in ((0, 35), (3, 65), (5, 75), (7, 65), (8, 72)):
+            header.setSectionResizeMode(col, QHeaderView.Fixed)
+            self.alerts_table.setColumnWidth(col, width)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.Stretch)
+        header.setSectionResizeMode(6, QHeaderView.Stretch)
+        self.alerts_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.alerts_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.alerts_table.setStyleSheet(self.alerts_table.styleSheet() + """
+            QTableWidget::item:selected {
+                background-color: #104466;
+                color: #F2F8FF;
+            }
+            QTableWidget::item:hover {
+                background-color: #0B2A45;
+            }
+        """)
+        self.alerts_table.itemSelectionChanged.connect(self.on_alert_selected)
+        table_layout.addWidget(self.alerts_table)
+
+        table_footer = QHBoxLayout()
+        self.alerts_count_label = QLabel("Showing 0 alerts")
+        self.alerts_count_label.setStyleSheet("color:#9AB1C9;font-size:9pt;background:transparent;border:none;")
+        table_footer.addWidget(self.alerts_count_label)
+        table_footer.addStretch()
+        self.alerts_prev_button = QPushButton("‹")
+        self.alerts_page_label = QLabel("1")
+        self.alerts_next_button = QPushButton("›")
+        for button in (self.alerts_prev_button, self.alerts_next_button):
+            button.setFixedSize(29, 27)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setStyleSheet("QPushButton{background:#09223C;color:#D7E7F5;border:1px solid #245273;border-radius:6px;font-size:16px;} QPushButton:hover{background:#0C4267;}")
+        self.alerts_page_label.setFixedSize(28, 27)
+        self.alerts_page_label.setAlignment(Qt.AlignCenter)
+        self.alerts_page_label.setStyleSheet("background:#087ED8;color:white;border-radius:6px;font-weight:bold;")
+        self.alerts_prev_button.clicked.connect(lambda: self.change_alert_page(-1))
+        self.alerts_next_button.clicked.connect(lambda: self.change_alert_page(1))
+        table_footer.addWidget(self.alerts_prev_button)
+        table_footer.addWidget(self.alerts_page_label)
+        table_footer.addWidget(self.alerts_next_button)
+        table_layout.addLayout(table_footer)
+        # Use the full available width for the alerts table.
+        # Details are placed underneath to prevent clipped columns on smaller windows.
+        layout.addWidget(table_panel)
+
+        # Selected alert details: network facts + AI helper + signal level.
+        details_panel = QFrame()
+        details_panel.setObjectName("alertDetailsPanel")
+        details_panel.setStyleSheet("QFrame#alertDetailsPanel{background:#04152B;border:1px solid #145078;border-radius:11px;}")
+        details_layout = QVBoxLayout(details_panel)
+        details_layout.setContentsMargins(12, 9, 12, 10)
+        details_layout.setSpacing(8)
+        details_heading = QHBoxLayout()
+        details_icon = QLabel()
+        details_icon.setPixmap(qta.icon("fa5s.exclamation-triangle", color="#FF6378").pixmap(17, 17))
+        details_heading.addWidget(details_icon)
+        details_title = QLabel("Alert Details")
+        details_title.setStyleSheet("color:#F1F7FF;font-size:12px;font-weight:800;background:transparent;border:none;")
+        details_heading.addWidget(details_title)
+        details_heading.addStretch()
+        details_layout.addLayout(details_heading)
+
+        detail_columns = QHBoxLayout()
+        detail_columns.setSpacing(12)
+
+        # Network information column
+        network_box = QFrame()
+        network_box.setStyleSheet("QFrame{background:transparent;border:none;}")
+        network_layout = QVBoxLayout(network_box)
+        network_layout.setContentsMargins(0, 0, 0, 0)
+        network_layout.setSpacing(4)
+        network_title = QLabel("ⓘ  Network Information")
+        network_title.setStyleSheet("color:#C7DDF0;font-size:10px;font-weight:800;background:transparent;border:none;")
+        network_layout.addWidget(network_title)
+        self.alert_detail_labels = {}
+        for key, label_text in (
+            ("ssid", "SSID"),
+            ("bssid", "BSSID"),
+            ("signal", "Signal Strength"),
+            ("channel", "Channel"),
+            ("security", "Security"),
+            ("created_at", "Detected At"),
+            ("status", "Status"),
+            ("risk", "Risk Level"),
+        ):
+            row = QHBoxLayout()
+            name_label = QLabel(label_text + ":")
+            name_label.setFixedWidth(92)
+            name_label.setStyleSheet("color:#8EA8C1;font-size:9px;background:transparent;border:none;")
+            value_label = QLabel("—")
+            value_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            value_label.setWordWrap(True)
+            value_label.setStyleSheet("color:#DCEAF6;font-size:9px;background:transparent;border:none;")
+            row.addWidget(name_label)
+            row.addWidget(value_label, 1)
+            network_layout.addLayout(row)
+            self.alert_detail_labels[key] = value_label
+        detail_columns.addWidget(network_box, 4)
+
+        separator1 = QFrame()
+        separator1.setFrameShape(QFrame.VLine)
+        separator1.setStyleSheet("color:#17415F;")
+        detail_columns.addWidget(separator1)
+
+        # AI assistant prompt instead of the former reason/recommendation text.
+        ai_box = QFrame()
+        ai_box.setStyleSheet("QFrame{background:transparent;border:none;}")
+        ai_layout = QVBoxLayout(ai_box)
+        ai_layout.setContentsMargins(2, 0, 2, 0)
+        ai_layout.setSpacing(8)
+        ai_title_row = QHBoxLayout()
+        ai_icon = QLabel()
+        ai_icon.setPixmap(qta.icon("fa5s.robot", color="#19D7FF").pixmap(18, 18))
+        ai_title_row.addWidget(ai_icon)
+        ai_title = QLabel("AI Security Assistant")
+        ai_title.setStyleSheet("color:#C7DDF0;font-size:10px;font-weight:800;background:transparent;border:none;")
+        ai_title_row.addWidget(ai_title)
+        ai_layout.addLayout(ai_title_row)
+        ai_description = QLabel("Want to understand why this alert was generated or what to check next?")
+        ai_description.setWordWrap(True)
+        ai_description.setStyleSheet("color:#AFC5D8;font-size:10px;background:transparent;border:none;")
+        ai_layout.addWidget(ai_description)
+        self.alert_ask_ai_button = QPushButton("  Ask AI About This Alert")
+        self.alert_ask_ai_button.setMinimumHeight(35)
+        self.alert_ask_ai_button.setCursor(Qt.PointingHandCursor)
+        self.alert_ask_ai_button.setIcon(qta.icon("fa5s.robot", color="#FFFFFF"))
+        self.alert_ask_ai_button.setStyleSheet("QPushButton{background:#073B5B;color:#EAF7FF;border:1px solid #159BC5;border-radius:7px;padding:7px 10px;font-weight:700;} QPushButton:hover{background:#0A5276;}")
+        self.alert_ask_ai_button.clicked.connect(self.ask_ai_about_selected_alert)
+        ai_layout.addWidget(self.alert_ask_ai_button)
+        ai_layout.addStretch()
+        detail_columns.addWidget(ai_box, 4)
+
+        separator2 = QFrame()
+        separator2.setFrameShape(QFrame.VLine)
+        separator2.setStyleSheet("color:#17415F;")
+        detail_columns.addWidget(separator2)
+
+        # Signal strength column
+        signal_box = QFrame()
+        signal_box.setStyleSheet("QFrame{background:transparent;border:none;}")
+        signal_layout = QVBoxLayout(signal_box)
+        signal_layout.setContentsMargins(0, 0, 0, 0)
+        signal_layout.setSpacing(8)
+        signal_title = QLabel("⌁  Signal Strength")
+        signal_title.setStyleSheet("color:#C7DDF0;font-size:10px;font-weight:800;background:transparent;border:none;")
+        signal_layout.addWidget(signal_title)
+        self.alert_signal_value = QLabel("—")
+        self.alert_signal_value.setAlignment(Qt.AlignCenter)
+        self.alert_signal_value.setStyleSheet("color:#F2F7FF;font-size:22px;font-weight:800;background:transparent;border:none;")
+        signal_layout.addWidget(self.alert_signal_value)
+        self.alert_signal_bar = QProgressBar()
+        self.alert_signal_bar.setRange(0, 100)
+        self.alert_signal_bar.setTextVisible(False)
+        self.alert_signal_bar.setFixedHeight(12)
+        self.alert_signal_bar.setStyleSheet("QProgressBar{background:#102A43;border:1px solid #1B4969;border-radius:6px;} QProgressBar::chunk{background:#FF5570;border-radius:5px;}")
+        signal_layout.addWidget(self.alert_signal_bar)
+        self.alert_signal_status = QLabel("No alert selected")
+        self.alert_signal_status.setAlignment(Qt.AlignCenter)
+        self.alert_signal_status.setStyleSheet("color:#9AB1C9;font-size:9px;background:transparent;border:none;")
+        signal_layout.addWidget(self.alert_signal_status)
+        signal_layout.addStretch()
+        detail_columns.addWidget(signal_box, 2)
+        details_layout.addLayout(detail_columns)
+
+        action_row = QHBoxLayout()
+        action_row.addStretch()
+        self.alert_resolve_button = QPushButton("  Mark as Resolved")
+        self.alert_resolve_button.setIcon(qta.icon("fa5s.check", color="#FFFFFF"))
+        self.alert_export_button = QPushButton("  Export Alert")
+        self.alert_export_button.setIcon(qta.icon("fa5s.download", color="#FFFFFF"))
+        for button in (self.alert_resolve_button, self.alert_export_button):
+            button.setMinimumHeight(34)
+            button.setCursor(Qt.PointingHandCursor)
+        self.alert_resolve_button.setStyleSheet("QPushButton{background:#063D36;color:#DFFFF5;border:1px solid #13B98C;border-radius:6px;padding:7px 12px;font-weight:700;} QPushButton:hover{background:#07594B;}")
+        self.alert_export_button.setStyleSheet("QPushButton{background:#09223C;color:#D7E7F5;border:1px solid #245273;border-radius:6px;padding:7px 12px;font-weight:700;} QPushButton:hover{background:#0C4267;}")
+        self.alert_resolve_button.clicked.connect(self.resolve_selected_alert)
+        self.alert_export_button.clicked.connect(self.export_selected_alert)
+        action_row.addWidget(self.alert_resolve_button)
+        action_row.addWidget(self.alert_export_button)
+        details_layout.addLayout(action_row)
+        layout.addWidget(details_panel)
+
+        # Let the table use the full page width and keep all columns readable.
+        table_panel.setMinimumWidth(0)
+        details_panel.setMinimumWidth(0)
+        self.alerts_table.setMinimumHeight(270)
+        self.alerts_table.setMaximumHeight(320)
+
+        self.alert_rows_cache = []
+        self.alert_filtered_rows = []
+        self.alert_current_page = 0
+        self.alert_page_size = 5
+        self.selected_alert = None
+        scroll.setWidget(content)
+        page_layout.addWidget(scroll)
         return page
+
+    def create_alert_stat_card(self, title, value, description, accent, icon_name):
+        card = QFrame()
+        card.setMinimumHeight(58)
+        card.setStyleSheet(f"QFrame{{background:#081B30;border:1px solid {accent};border-radius:9px;}}")
+        row = QHBoxLayout(card)
+        row.setContentsMargins(9, 6, 8, 6)
+        icon_label = QLabel()
+        icon_label.setFixedSize(36, 36)
+        icon_label.setAlignment(Qt.AlignCenter)
+        # Use explicit dark-tinted fills; Qt treats 8-digit hex colors as
+        # ARGB, so appending "22" to a hex color can produce unintended hues.
+        icon_backgrounds = {
+            "#FF5570": "#3A1C31",
+            "#E7BD28": "#382F18",
+            "#21D6A0": "#103A36",
+        }
+        icon_borders = {
+            "#FF5570": "#8D354E",
+            "#E7BD28": "#80691E",
+            "#21D6A0": "#187A62",
+        }
+        icon_label.setPixmap(qta.icon(icon_name, color=accent).pixmap(19, 19))
+        icon_label.setStyleSheet(
+            f"background:{icon_backgrounds.get(accent, '#102A43')};"
+            f"border:1px solid {icon_borders.get(accent, '#245273')};"
+            "border-radius:18px;"
+        )
+        row.addWidget(icon_label)
+        text_layout = QVBoxLayout()
+        text_layout.setSpacing(0)
+        title_label = QLabel(title)
+        title_label.setStyleSheet("color:#E7F0FA;font-size:9px;font-weight:700;background:transparent;border:none;")
+        value_label = QLabel(str(value))
+        value_label.setObjectName("alertStatValue")
+        value_label.setStyleSheet(f"color:{accent};font-size:17px;font-weight:900;background:transparent;border:none;")
+        desc_label = QLabel(description)
+        desc_label.setStyleSheet("color:#8EA8C1;font-size:8px;background:transparent;border:none;")
+        text_layout.addWidget(title_label)
+        text_layout.addWidget(value_label)
+        text_layout.addWidget(desc_label)
+        row.addLayout(text_layout, 1)
+        return card
+
     # ======================================================
     # SETTINGS PAGE
     # ======================================================
     def create_settings_page(self):
-        # A scroll area prevents the lower settings cards from being
-        # clipped when the application window is not tall enough.
         page = QWidget()
+        page.setStyleSheet("background-color:#020B18;")
         page_layout = QVBoxLayout(page)
         page_layout.setContentsMargins(0, 0, 0, 0)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        content = QWidget()
-        layout = QVBoxLayout(content)
-        layout.setContentsMargins(12, 8, 12, 16)
-        layout.setSpacing(14)
-        title = QLabel("System Settings")
-        title.setStyleSheet("""
-            QLabel {
-                color: #FFFFFF;
-                font-size: 18px;
-                font-weight: bold;
-                background: transparent;
-                border: none;
-            }
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setStyleSheet("""
+            QScrollArea { background:#020B18; border:none; }
+            QScrollBar:vertical { background:#041326; width:11px; margin:2px; }
+            QScrollBar::handle:vertical { background:#17618A; min-height:35px; border-radius:5px; }
+            QScrollBar::handle:vertical:hover { background:#159BD0; }
         """)
-        layout.addWidget(title)
+
+        content = QWidget()
+        content.setStyleSheet("background:#020B18;")
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(12, 8, 12, 18)
+        layout.setSpacing(16)
+
         description = QLabel(
-            "Customize monitoring, notifications, and appearance."
+            "Configure system monitoring, notifications, account, and data management."
         )
-        description.setStyleSheet(
-            "color: #8EA8C1; font-size: 12px; background: transparent; border: none;"
-        )
+        description.setStyleSheet("color:#8EA8C1; font-size:12px; background:transparent;")
         layout.addWidget(description)
-        # Appearance
-        appearance_card = self.create_settings_card("Appearance")
-        appearance_layout = QHBoxLayout()
-        appearance_label = QLabel("Theme Mode")
-        appearance_label.setStyleSheet(
-            "color: #D7E7F5; background: transparent; border: none;"
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(16)
+
+        # Monitoring Settings
+        monitoring = self.create_settings_card(
+            "Monitoring Settings",
+            "Configure Wi-Fi scanning and monitoring options.",
+            "fa5s.wifi",
         )
-        self.theme_combo = QComboBox()
-        self.theme_combo.addItems(["Dark Mode", "Light Mode"])
-        self.theme_combo.setMinimumWidth(180)
-        self.theme_combo.setMinimumHeight(32)
-        appearance_layout.addWidget(appearance_label)
-        appearance_layout.addStretch()
-        appearance_layout.addWidget(self.theme_combo)
-        appearance_card.layout().addLayout(appearance_layout)
-        layout.addWidget(appearance_card)
-        # Automatic scanning
-        scan_card = self.create_settings_card("Automatic Scanning")
-        self.auto_scan_checkbox = QCheckBox("Enable automatic Wi-Fi scanning")
-        self.auto_scan_checkbox.setMinimumHeight(28)
-        checkbox_style = """
-            QCheckBox {
-                color: #D7E7F5;
-                spacing: 10px;
-                background: transparent;
-                border: none;
-                padding: 5px 0;
-            }
-            QCheckBox::indicator {
-                width: 18px;
-                height: 18px;
-                border: 1px solid #6F8BA5;
-                border-radius: 4px;
-                background-color: #07182D;
-            }
-            QCheckBox::indicator:hover {
-                border: 1px solid #19D7FF;
-            }
-            QCheckBox::indicator:checked {
-                background-color: #087ED8;
-                border: 1px solid #19D7FF;
-            }
-        """
-        self.auto_scan_checkbox.setStyleSheet(checkbox_style)
-        interval_layout = QHBoxLayout()
+        self.auto_scan_checkbox = QCheckBox("Automatic Scanning")
+        self.auto_scan_checkbox.setMinimumHeight(30)
+        self.auto_scan_checkbox.setStyleSheet(self.settings_checkbox_style())
+        self.auto_scan_checkbox.toggled.connect(self.update_scan_status_label)
+
+        interval_row = QHBoxLayout()
         interval_label = QLabel("Scan Interval")
-        interval_label.setStyleSheet(
-            "color: #D7E7F5; background: transparent; border: none;"
-        )
+        interval_label.setStyleSheet("color:#D7E7F5; background:transparent;")
         self.scan_interval_combo = QComboBox()
         self.scan_interval_combo.addItem("30 seconds", 30)
         self.scan_interval_combo.addItem("1 minute", 60)
         self.scan_interval_combo.addItem("5 minutes", 300)
-        self.scan_interval_combo.setMinimumWidth(180)
-        self.scan_interval_combo.setMinimumHeight(32)
-        interval_layout.addWidget(interval_label)
-        interval_layout.addStretch()
-        interval_layout.addWidget(self.scan_interval_combo)
-        scan_card.layout().addWidget(self.auto_scan_checkbox)
-        scan_card.layout().addLayout(interval_layout)
-        layout.addWidget(scan_card)
-        # Notifications
-        alerts_card = self.create_settings_card("Notifications")
-        # Reuse the visible checkbox style defined above.
+        self.scan_interval_combo.addItem("10 minutes", 600)
+        self.scan_interval_combo.setMinimumWidth(170)
+        self.scan_interval_combo.setMinimumHeight(34)
+        self.scan_interval_combo.setStyleSheet(self.settings_combo_style())
+        interval_row.addWidget(interval_label)
+        interval_row.addStretch()
+        interval_row.addWidget(self.scan_interval_combo)
+
+        status_row = QHBoxLayout()
+        status_label = QLabel("Scanning Status")
+        status_label.setStyleSheet("color:#D7E7F5; background:transparent;")
+        self.scanning_status_label = QLabel()
+        self.scanning_status_label.setAlignment(Qt.AlignCenter)
+        self.scanning_status_label.setMinimumWidth(112)
+        status_row.addWidget(status_label)
+        status_row.addStretch()
+        status_row.addWidget(self.scanning_status_label)
+
+        monitoring.layout().addWidget(self.auto_scan_checkbox)
+        monitoring.layout().addLayout(interval_row)
+        monitoring.layout().addLayout(status_row)
+
+        # Notification Settings
+        notifications = self.create_settings_card(
+            "Notification Settings",
+            "Manage system alerts and notifications.",
+            "fa5s.bell",
+        )
         self.security_alerts_checkbox = QCheckBox(
             "Enable security alert notifications"
         )
@@ -1984,79 +2795,450 @@ class DashboardWindow(QWidget):
             "Play a sound for suspicious APs"
         )
         for checkbox in (self.security_alerts_checkbox, self.alert_sound_checkbox):
-            checkbox.setStyleSheet(checkbox_style)
-            checkbox.setMinimumHeight(34)
-            alerts_card.layout().addWidget(checkbox)
-        layout.addWidget(alerts_card)
-        # System information
-        info_card = self.create_settings_card("System Information")
-        info = QLabel(
-            "Rogue Wi-Fi Detection System\n"
-            "Technology: Python + PySide6 + SQLite\n"
-            "Detection Method: Comparison-based\n"
-            "Automatic Blocking: Disabled"
+            checkbox.setMinimumHeight(30)
+            checkbox.setStyleSheet(self.settings_checkbox_style())
+            notifications.layout().addWidget(checkbox)
+
+        # Security & Account
+        account = self.create_settings_card(
+            "Security & Account",
+            "Manage your administrator account information.",
+            "fa5s.user-shield",
         )
-        info.setWordWrap(True)
-        info.setMinimumHeight(82)
-        info.setStyleSheet(
-            "color: #8EA8C1; font-size: 12px; background: transparent; border: none;"
-        )
-        info_card.layout().addWidget(info)
-        layout.addWidget(info_card)
-        # Administrator account security
-        account_card = self.create_settings_card("Account Security")
-        account_description = QLabel(
-            "Change the administrator username or password."
-        )
-        account_description.setWordWrap(True)
-        account_description.setStyleSheet(
-            "color: #8EA8C1; font-size: 12px; background: transparent; border: none;"
-        )
-        account_card.layout().addWidget(account_description)
+        account_row = QHBoxLayout()
+        username_caption = QLabel("Current Username")
+        username_caption.setStyleSheet("color:#D7E7F5; background:transparent;")
         self.account_username_label = QLabel(
-            f"Current username: {self.login_controller.get_username() or 'Unavailable'}"
+            self.login_controller.get_username() or "Unavailable"
         )
-        self.account_username_label.setStyleSheet(
-            "color: #D7E7F5; background: transparent; border: none;"
+        self.account_username_label.setStyleSheet("""
+            QLabel {
+                color:#EAF4FF; background:#0A223B;
+                border:1px solid #245273; border-radius:7px;
+                padding:8px 12px; font-weight:600;
+            }
+        """)
+        account_row.addWidget(username_caption)
+        account_row.addStretch()
+        account_row.addWidget(self.account_username_label)
+        account.layout().addLayout(account_row)
+
+        account_buttons = QHBoxLayout()
+        change_username_button = QPushButton("Change Username")
+        change_password_button = QPushButton("Change Password")
+        for button in (change_username_button, change_password_button):
+            button.setMinimumHeight(42)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setStyleSheet(self.settings_button_style())
+        change_username_button.clicked.connect(self.open_username_change_dialog)
+        change_password_button.clicked.connect(self.open_password_change_dialog)
+        account_buttons.addWidget(change_username_button)
+        account_buttons.addWidget(change_password_button)
+        account.layout().addLayout(account_buttons)
+
+        # Data Management
+        data = self.create_settings_card(
+            "Data Management",
+            "Export records and create a safe database backup.",
+            "fa5s.database",
         )
-        account_card.layout().addWidget(self.account_username_label)
-        account_button = QPushButton("Manage Administrator Account")
-        account_button.setMinimumHeight(42)
-        account_button.setCursor(Qt.PointingHandCursor)
-        account_button.setStyleSheet("""
+        for label_text, button_text, icon_name, callback in (
+            ("Export Detected APs (CSV)", "Export", "fa5s.download", self.export_detected_aps),
+            ("Export Alerts (CSV)", "Export", "fa5s.download", self.export_alerts),
+            ("Create Database Backup", "Backup", "fa5s.database", self.backup_database),
+        ):
+            row = QHBoxLayout()
+            label = QLabel(label_text)
+            label.setStyleSheet("color:#D7E7F5; background:transparent;")
+            button = QPushButton(button_text)
+            button.setIcon(qta.icon(icon_name, color="#19D7FF"))
+            button.setMinimumWidth(112)
+            button.setMinimumHeight(38)
+            button.setStyleSheet(self.settings_button_style())
+            button.clicked.connect(callback)
+            row.addWidget(label)
+            row.addStretch()
+            row.addWidget(button)
+            data.layout().addLayout(row)
+
+        # About System
+        about = self.create_settings_card(
+            "About System",
+            "System information and implementation details.",
+            "fa5s.info-circle",
+        )
+        about_grid = QGridLayout()
+        about_grid.setHorizontalSpacing(18)
+        about_grid.setVerticalSpacing(8)
+        about_items = [
+            ("System", "Rogue Wi-Fi Access Point Detection System"),
+            ("Technologies", "Python, PySide6, SQLite"),
+            ("Detection Method", "BSSID Comparison (Monitoring & Trusted List)"),
+            ("Version", "1.0"),
+        ]
+        for column, (heading, value) in enumerate(about_items):
+            item_widget = QWidget()
+            # Do not paint a separate dark rectangle behind each information
+            # cell. Let the About System card background show through.
+            item_widget.setAutoFillBackground(False)
+            item_widget.setAttribute(Qt.WA_StyledBackground, False)
+            item_widget.setAttribute(Qt.WA_TranslucentBackground, True)
+            item_widget.setStyleSheet(
+                "QWidget { background-color: rgba(0,0,0,0); border: none; }"
+            )
+            item_layout = QVBoxLayout(item_widget)
+            item_layout.setContentsMargins(8, 4, 8, 4)
+            item_layout.setSpacing(5)
+            heading_label = QLabel(heading)
+            heading_label.setStyleSheet(
+                "color:#19D7FF; font-weight:700; background-color:rgba(0,0,0,0); border:none;"
+            )
+            value_label = QLabel(value)
+            value_label.setWordWrap(True)
+            value_label.setStyleSheet(
+                "color:#D7E7F5; background-color:rgba(0,0,0,0); border:none; font-size:11px;"
+            )
+            item_layout.addWidget(heading_label)
+            item_layout.addWidget(value_label)
+            column_index = column * 2
+            about_grid.addWidget(item_widget, 0, column_index)
+            if column < len(about_items) - 1:
+                separator = QFrame()
+                separator.setFrameShape(QFrame.VLine)
+                separator.setStyleSheet("color:#245273;")
+                about_grid.addWidget(separator, 0, column_index + 1)
+        for about_column in (0, 2, 4, 6):
+            about_grid.setColumnStretch(about_column, 1)
+        about.layout().addLayout(about_grid)
+
+        grid.addWidget(monitoring, 0, 0)
+        grid.addWidget(notifications, 0, 1)
+        grid.addWidget(account, 1, 0)
+        grid.addWidget(data, 1, 1)
+        grid.addWidget(about, 2, 0, 1, 2)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        layout.addLayout(grid)
+
+        save_row = QHBoxLayout()
+        save_row.addStretch()
+        self.save_settings_button = QPushButton("Save Settings")
+        self.save_settings_button.setIcon(qta.icon("fa5s.save", color="#041226"))
+        self.save_settings_button.setMinimumSize(210, 44)
+        self.save_settings_button.setCursor(Qt.PointingHandCursor)
+        self.save_settings_button.setStyleSheet("""
             QPushButton {
-                background-color: #087ED8;
-                color: #FFFFFF;
-                border: 1px solid #19D7FF;
-                border-radius: 8px;
-                padding: 8px 14px;
-                font-weight: bold;
+                background:#19C7E8; color:#041226;
+                border:1px solid #42E2FF; border-radius:9px;
+                padding:10px 20px; font-weight:800; font-size:12px;
             }
-            QPushButton:hover { background-color: #0A9AE8; }
+            QPushButton:hover { background:#42DDF5; }
+            QPushButton:pressed { background:#0AA6C5; }
         """)
-        account_button.clicked.connect(self.open_account_settings)
-        account_card.layout().addWidget(account_button)
-        layout.addWidget(account_card)
-        save_button = QPushButton("Save Settings")
-        save_button.setMinimumHeight(46)
-        save_button.setCursor(Qt.PointingHandCursor)
-        save_button.setStyleSheet("""
-            QPushButton {
-                background-color: #087ED8;
-                color: #FFFFFF;
-                border: 1px solid #19D7FF;
-                border-radius: 8px;
-                padding: 9px 18px;
-                font-weight: bold;
-            }
-            QPushButton:hover { background-color: #0A9AE8; }
-        """)
-        save_button.clicked.connect(self.save_settings)
-        layout.addWidget(save_button)
+        self.save_settings_button.clicked.connect(self.save_settings)
+        save_row.addWidget(self.save_settings_button)
+        save_row.addStretch()
+        layout.addLayout(save_row)
         layout.addStretch(1)
+
         scroll.setWidget(content)
         page_layout.addWidget(scroll)
         return page
+
+    def settings_checkbox_style(self):
+        return """
+            QCheckBox {
+                color:#D7E7F5; spacing:10px; background:transparent;
+                border:none; padding:4px 0;
+            }
+            QCheckBox::indicator {
+                width:18px; height:18px; border:1px solid #6F8BA5;
+                border-radius:5px; background:#07182D;
+            }
+            QCheckBox::indicator:hover { border:1px solid #19D7FF; }
+            QCheckBox::indicator:checked {
+                background:#087ED8; border:1px solid #19D7FF;
+            }
+        """
+
+    def settings_combo_style(self):
+        return """
+            QComboBox {
+                background:#07182D; color:#EAF4FF;
+                border:1px solid #245273; border-radius:7px;
+                padding:6px 10px;
+            }
+            QComboBox:hover { border:1px solid #19D7FF; }
+            QComboBox QAbstractItemView {
+                background:#07182D; color:#EAF4FF;
+                selection-background-color:#104466;
+                selection-color:#FFFFFF;
+                border:1px solid #245273;
+            }
+        """
+
+    def settings_button_style(self):
+        return """
+            QPushButton {
+                background:#082D4C; color:#D9F2FF;
+                border:1px solid #168BC0; border-radius:7px;
+                padding:7px 12px; font-weight:700;
+            }
+            QPushButton:hover { background:#0A4268; }
+            QPushButton:pressed { background:#061D34; }
+        """
+
+    def create_settings_card(self, heading, subtitle="", icon_name="fa5s.cog"):
+        card = QFrame()
+        card.setObjectName("settingsCard")
+        card.setStyleSheet("""
+            QFrame#settingsCard {
+                background:#07182D;
+                border:1px solid #176087;
+                border-radius:13px;
+            }
+        """)
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(16, 13, 16, 14)
+        card_layout.setSpacing(9)
+
+        header = QHBoxLayout()
+        icon_label = QLabel()
+        icon_label.setFixedSize(42, 42)
+        icon_label.setAlignment(Qt.AlignCenter)
+        icon_label.setStyleSheet(
+            "background:#0B3852; border:1px solid #145078; border-radius:10px;"
+        )
+        icon_label.setPixmap(qta.icon(icon_name, color="#19D7FF").pixmap(25, 25))
+
+        title_box = QVBoxLayout()
+        title_box.setSpacing(2)
+        heading_label = QLabel(heading)
+        heading_label.setStyleSheet(
+            "color:#FFFFFF; font-size:15px; font-weight:800; background:transparent;"
+        )
+        title_box.addWidget(heading_label)
+        if subtitle:
+            subtitle_label = QLabel(subtitle)
+            subtitle_label.setWordWrap(True)
+            subtitle_label.setStyleSheet(
+                "color:#AFC5D8; font-size:10px; background:transparent;"
+            )
+            title_box.addWidget(subtitle_label)
+
+        header.addWidget(icon_label)
+        header.addSpacing(7)
+        header.addLayout(title_box, 1)
+        card_layout.addLayout(header)
+
+        divider = QFrame()
+        divider.setFrameShape(QFrame.HLine)
+        divider.setStyleSheet("color:#245273; background:#245273; max-height:1px;")
+        card_layout.addWidget(divider)
+        return card
+
+    def update_scan_status_label(self, enabled=None):
+        if not hasattr(self, "scanning_status_label"):
+            return
+        is_running = self.auto_scan_timer.isActive()
+        if enabled is False:
+            is_running = False
+        if is_running:
+            self.scanning_status_label.setText("●  Running")
+            self.scanning_status_label.setStyleSheet(
+                "color:#20D99A; background:#052B2A; border:1px solid #087A63;"
+                "border-radius:15px; padding:6px 10px; font-weight:700;"
+            )
+        else:
+            self.scanning_status_label.setText("●  Stopped")
+            self.scanning_status_label.setStyleSheet(
+                "color:#AFC5D8; background:#10243A; border:1px solid #35516B;"
+                "border-radius:15px; padding:6px 10px; font-weight:700;"
+            )
+
+    def export_detected_aps(self):
+        self.export_database_rows(
+            self.database.get_detected_aps(),
+            "Export Detected Access Points",
+            "detected_access_points.csv",
+        )
+
+    def export_alerts(self):
+        self.export_database_rows(
+            self.database.get_alerts(),
+            "Export Security Alerts",
+            "security_alerts.csv",
+        )
+
+    def export_database_rows(self, rows, dialog_title, default_name):
+        if not rows:
+            QMessageBox.information(self, "No Data", "There are no records to export yet.")
+            return
+
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, dialog_title, default_name, "CSV Files (*.csv)"
+        )
+        if not file_path:
+            return
+        if not file_path.lower().endswith(".csv"):
+            file_path += ".csv"
+
+        try:
+            records = [dict(row) for row in rows]
+            fieldnames = list(records[0].keys())
+            with open(file_path, "w", newline="", encoding="utf-8-sig") as csv_file:
+                writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(records)
+            QMessageBox.information(
+                self, "Export Complete",
+                f"Successfully exported {len(records)} record(s)."
+            )
+        except Exception as error:
+            QMessageBox.critical(self, "Export Failed", str(error))
+
+    def backup_database(self):
+        from pathlib import Path
+        from datetime import datetime
+        import sqlite3
+
+        source_path = Path(self.database.database_path)
+        if not source_path.exists():
+            QMessageBox.warning(self, "Backup Failed", "The database file could not be found.")
+            return
+
+        default_name = f"rogue_wifi_backup_{datetime.now():%Y%m%d_%H%M%S}.db"
+        destination, _ = QFileDialog.getSaveFileName(
+            self, "Create Database Backup", default_name,
+            "SQLite Database (*.db)"
+        )
+        if not destination:
+            return
+        if not destination.lower().endswith(".db"):
+            destination += ".db"
+
+        try:
+            source_connection = sqlite3.connect(str(source_path))
+            destination_connection = sqlite3.connect(destination)
+            try:
+                source_connection.backup(destination_connection)
+            finally:
+                destination_connection.close()
+                source_connection.close()
+            QMessageBox.information(
+                self, "Backup Complete",
+                "The database backup was created successfully."
+            )
+        except Exception as error:
+            QMessageBox.critical(self, "Backup Failed", str(error))
+
+    def open_username_change_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Change Administrator Username")
+        dialog.setMinimumWidth(390)
+        dialog.setStyleSheet("""
+            QDialog { background:#061529; }
+            QLabel { color:#D7E7F5; background:transparent; }
+            QLineEdit {
+                background:#07182D; color:#FFFFFF; border:1px solid #245273;
+                border-radius:6px; padding:8px;
+            }
+            QPushButton {
+                background:#087ED8; color:#FFFFFF; border:1px solid #19D7FF;
+                border-radius:7px; padding:9px; font-weight:bold;
+            }
+            QPushButton:hover { background:#0A9AE8; }
+        """)
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        current_password = QLineEdit()
+        current_password.setEchoMode(QLineEdit.Password)
+        current_password.setPlaceholderText("Enter current password")
+        new_username = QLineEdit()
+        new_username.setPlaceholderText("Enter new username")
+        form.addRow("Current Password:", current_password)
+        form.addRow("New Username:", new_username)
+        layout.addLayout(form)
+        save_button = QPushButton("Update Username")
+        save_button.clicked.connect(lambda: self._save_username_change(
+            dialog, current_password.text(), new_username.text()
+        ))
+        layout.addWidget(save_button)
+        dialog.exec()
+
+    def _save_username_change(self, dialog, current_password, new_username):
+        new_username = new_username.strip()
+        if not new_username:
+            QMessageBox.warning(dialog, "Missing Username", "Enter a new username.")
+            return
+        success, message = self.login_controller.change_credentials(
+            current_password, new_username=new_username
+        )
+        if not success:
+            QMessageBox.warning(dialog, "Update Failed", message)
+            return
+        self.account_username_label.setText(new_username)
+        if hasattr(self, "profile_name_label"):
+            self.profile_name_label.setText(new_username)
+        QMessageBox.information(dialog, "Username Updated", message)
+        dialog.accept()
+
+    def open_password_change_dialog(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Change Administrator Password")
+        dialog.setMinimumWidth(390)
+        dialog.setStyleSheet("""
+            QDialog { background:#061529; }
+            QLabel { color:#D7E7F5; background:transparent; }
+            QLineEdit {
+                background:#07182D; color:#FFFFFF; border:1px solid #245273;
+                border-radius:6px; padding:8px;
+            }
+            QPushButton {
+                background:#087ED8; color:#FFFFFF; border:1px solid #19D7FF;
+                border-radius:7px; padding:9px; font-weight:bold;
+            }
+            QPushButton:hover { background:#0A9AE8; }
+        """)
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        current_password = QLineEdit()
+        current_password.setEchoMode(QLineEdit.Password)
+        current_password.setPlaceholderText("Enter current password")
+        new_password = QLineEdit()
+        new_password.setEchoMode(QLineEdit.Password)
+        new_password.setPlaceholderText("At least 8 characters")
+        confirm_password = QLineEdit()
+        confirm_password.setEchoMode(QLineEdit.Password)
+        confirm_password.setPlaceholderText("Re-enter new password")
+        form.addRow("Current Password:", current_password)
+        form.addRow("New Password:", new_password)
+        form.addRow("Confirm Password:", confirm_password)
+        layout.addLayout(form)
+        save_button = QPushButton("Update Password")
+        save_button.clicked.connect(lambda: self._save_password_change(
+            dialog, current_password.text(), new_password.text(),
+            confirm_password.text()
+        ))
+        layout.addWidget(save_button)
+        dialog.exec()
+
+    def _save_password_change(self, dialog, current_password, new_password, confirm_password):
+        if len(new_password) < 8:
+            QMessageBox.warning(dialog, "Weak Password", "The new password must contain at least 8 characters.")
+            return
+        if new_password != confirm_password:
+            QMessageBox.warning(dialog, "Password Mismatch", "The new password and confirmation do not match.")
+            return
+        success, message = self.login_controller.change_credentials(
+            current_password, new_password=new_password
+        )
+        if not success:
+            QMessageBox.warning(dialog, "Update Failed", message)
+            return
+        QMessageBox.information(dialog, "Password Updated", message)
+        dialog.accept()
+
     def open_account_settings(self):
         dialog = QDialog(self)
         dialog.setWindowTitle("Administrator Account Security")
@@ -2154,63 +3336,32 @@ class DashboardWindow(QWidget):
             QMessageBox.warning(dialog, "Account Update Failed", message)
             return
         updated_username = self.login_controller.get_username() or "admin"
-        self.account_username_label.setText(
-            f"Current username: {updated_username}"
-        )
+        self.account_username_label.setText(updated_username)
         if hasattr(self, "profile_name_label"):
             self.profile_name_label.setText(updated_username)
         QMessageBox.information(dialog, "Account Updated", message)
         dialog.accept()
-    def create_settings_card(self, heading):
-        card = QFrame()
-        card.setStyleSheet("""
-            QFrame {
-                background-color: #07182D;
-                border: 1px solid #153754;
-                border-radius: 10px;
-            }
-        """)
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(16, 12, 16, 12)
-        card_layout.setSpacing(10)
-        heading_label = QLabel(heading)
-        heading_label.setStyleSheet("""
-            QLabel {
-                color: #19D7FF;
-                font-size: 13px;
-                font-weight: bold;
-                background: transparent;
-                border: none;
-            }
-        """)
-        card_layout.addWidget(heading_label)
-        return card
     def load_settings(self):
-        theme = self.settings.value("theme", "Dark Mode")
         auto_scan = self.settings.value("auto_scan", False, type=bool)
-        interval = self.settings.value("scan_interval", 60, type=int)
-        security_alerts = self.settings.value(
-            "security_alerts", True, type=bool
-        )
+        interval = self.settings.value("scan_interval", 300, type=int)
+        security_alerts = self.settings.value("security_alerts", True, type=bool)
         alert_sound = self.settings.value("alert_sound", False, type=bool)
-        self.theme_combo.setCurrentText(theme)
+
         interval_index = self.scan_interval_combo.findData(interval)
         self.scan_interval_combo.setCurrentIndex(
-            interval_index if interval_index >= 0 else 1
+            interval_index if interval_index >= 0 else 2
         )
         self.auto_scan_checkbox.setChecked(auto_scan)
         self.security_alerts_checkbox.setChecked(security_alerts)
         self.alert_sound_checkbox.setChecked(alert_sound)
-        self.apply_theme(theme)
         self.update_auto_scan()
+        self.update_scan_status_label()
+
     def save_settings(self):
-        theme = self.theme_combo.currentText()
-        interval = self.scan_interval_combo.currentData()
-        self.settings.setValue("theme", theme)
-        self.settings.setValue(
-            "auto_scan", self.auto_scan_checkbox.isChecked()
-        )
-        self.settings.setValue("scan_interval", interval)
+        interval = self.scan_interval_combo.currentData() or 300
+        self.settings.setValue("theme", "Dark Mode")
+        self.settings.setValue("auto_scan", self.auto_scan_checkbox.isChecked())
+        self.settings.setValue("scan_interval", int(interval))
         self.settings.setValue(
             "security_alerts", self.security_alerts_checkbox.isChecked()
         )
@@ -2218,39 +3369,83 @@ class DashboardWindow(QWidget):
             "alert_sound", self.alert_sound_checkbox.isChecked()
         )
         self.settings.sync()
-        self.apply_theme(theme)
+
         self.update_auto_scan()
+        self.update_scan_status_label()
         QMessageBox.information(
-            self,
-            "Settings Saved",
-            "Your settings have been saved successfully."
+            self, "Settings Saved",
+            "Your monitoring and notification settings have been saved."
         )
+
     def update_auto_scan(self):
         if self.auto_scan_checkbox.isChecked():
-            interval_seconds = self.scan_interval_combo.currentData() or 60
+            interval_seconds = self.scan_interval_combo.currentData() or 300
             self.auto_scan_timer.start(int(interval_seconds) * 1000)
         else:
             self.auto_scan_timer.stop()
+        self.update_scan_status_label()
+
     def apply_theme(self, theme):
-        replacements = {
-            "#020B18": "#F4F7FB",
-            "#041226": "#E8EEF5",
-            "#061529": "#FFFFFF",
-            "#07182D": "#FFFFFF",
-            "#081C32": "#F1F5F9",
-            "#0A223B": "#E2EAF2",
-            "#09213A": "#DCE8F2",
-            "#0D3150": "#D1E3F1",
-            "#102B45": "#D5DFE9",
-            "#123451": "#D7E1EA",
-            "#153754": "#D7E1EA",
-            "#245273": "#A9B8C8",
-            "#8EA8C1": "#334155",
-            "#718AA5": "#64748B",
-            "#6F8BA5": "#64748B",
-            "#D7E7F5": "#172B4D",
-            "#FFFFFF": "#172B4D",
-        }
+        """
+        Apply a consistent theme to every existing widget.
+        Light Mode converts dark surfaces to light surfaces and pale text to
+        dark text. Dark Mode restores each widget's original stylesheet.
+        """
+        def rgb(hex_color):
+            value = hex_color.lstrip("#")
+            if len(value) == 3:
+                value = "".join(ch * 2 for ch in value)
+            if len(value) != 6:
+                return None
+            try:
+                return tuple(int(value[i:i + 2], 16) for i in (0, 2, 4))
+            except ValueError:
+                return None
+
+        def luminance(color):
+            values = [v / 255 for v in color]
+            values = [v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4 for v in values]
+            return 0.2126 * values[0] + 0.7152 * values[1] + 0.0722 * values[2]
+
+        def light_surface(prefix, hex_value):
+            color = rgb(hex_value)
+            if color is None:
+                return match.group(0)
+            r, g, b = color
+            lum = luminance(color)
+            # Keep vivid semantic colors (red/green/yellow/bright cyan).
+            saturation = max(color) - min(color)
+            if saturation > 105 and max(color) > 170 and (r > 150 or g > 150):
+                return match.group(0)
+            if lum < 0.12:
+                replacement = "#F3F6FA"
+            elif lum < 0.25:
+                replacement = "#FFFFFF"
+            elif lum < 0.38:
+                replacement = "#F8FAFC"
+            else:
+                return match.group(0)
+            return prefix + replacement
+
+        def light_text(prefix, raw):
+            color = rgb(raw) if raw.startswith("#") else None
+            if raw.lower() == "white":
+                return prefix + "#172B4D"
+            if color is None:
+                return match.group(0)
+            r, g, b = color
+            lum = luminance(color)
+            saturation = max(color) - min(color)
+            # Keep saturated status colors, darken pale cyan/blue text,
+            # and convert white/light gray text to a readable navy.
+            if saturation > 105 and max(color) > 170:
+                return match.group(0)
+            if lum > 0.52:
+                if b > r * 1.12 and b > g * 0.95:
+                    return prefix + "#486581"
+                return prefix + "#172B4D"
+            return match.group(0)
+
         widgets = [self] + self.findChildren(QWidget)
         for widget in widgets:
             if not widget.property("originalStyleSheetSaved"):
@@ -2259,23 +3454,40 @@ class DashboardWindow(QWidget):
             original = widget.property("originalStyleSheet") or ""
             if theme == "Light Mode":
                 themed = original
-                for old_color, new_color in replacements.items():
-                    themed = themed.replace(old_color, new_color)
+                # Convert only background declarations, not border/icon colors.
+                themed = re.sub(
+                    r"((?:background-color|background)\s*:\s*)#([0-9A-Fa-f]{6})\b",
+                    lambda m: light_surface(m.group(1), "#" + m.group(2)),
+                    themed,
+                    flags=re.IGNORECASE,
+                )
+                themed = re.sub(
+                    r"(color\s*:\s*)(#[0-9A-Fa-f]{3,6}|white)\b",
+                    lambda m: light_text(m.group(1), m.group(2)),
+                    themed,
+                    flags=re.IGNORECASE,
+                )
+                # Common Qt styles sometimes use named white text or pale blue.
+                themed = themed.replace("color: white", "color: #172B4D")
+                themed = themed.replace("color:white", "color:#172B4D")
                 widget.setStyleSheet(themed)
             else:
                 widget.setStyleSheet(original)
+
         app = QApplication.instance()
         if app:
             from PySide6.QtGui import QPalette
             palette = QPalette()
             if theme == "Light Mode":
-                palette.setColor(QPalette.Window, QColor("#F4F7FB"))
+                palette.setColor(QPalette.Window, QColor("#F3F6FA"))
                 palette.setColor(QPalette.WindowText, QColor("#172B4D"))
                 palette.setColor(QPalette.Base, QColor("#FFFFFF"))
-                palette.setColor(QPalette.AlternateBase, QColor("#F1F5F9"))
-                palette.setColor(QPalette.Text, QColor("#172B4D"))
-                palette.setColor(QPalette.Button, QColor("#E8EEF5"))
+                palette.setColor(QPalette.AlternateBase, QColor("#F8FAFC"))
+                palette.setColor(QPalette.Text, QColor("#243B53"))
+                palette.setColor(QPalette.Button, QColor("#FFFFFF"))
                 palette.setColor(QPalette.ButtonText, QColor("#172B4D"))
+                palette.setColor(QPalette.Highlight, QColor("#D6EDF7"))
+                palette.setColor(QPalette.HighlightedText, QColor("#12324A"))
             else:
                 palette.setColor(QPalette.Window, QColor("#020B18"))
                 palette.setColor(QPalette.WindowText, QColor("#FFFFFF"))
@@ -2284,7 +3496,31 @@ class DashboardWindow(QWidget):
                 palette.setColor(QPalette.Text, QColor("#D7E7F5"))
                 palette.setColor(QPalette.Button, QColor("#07182D"))
                 palette.setColor(QPalette.ButtonText, QColor("#FFFFFF"))
+                palette.setColor(QPalette.Highlight, QColor("#104466"))
+                palette.setColor(QPalette.HighlightedText, QColor("#F2F8FF"))
             app.setPalette(palette)
+
+            if theme == "Light Mode":
+                app.setStyleSheet("""
+                    QToolTip {
+                        color: #172B4D;
+                        background: #FFFFFF;
+                        border: 1px solid #B8C7D6;
+                    }
+                    QMenu {
+                        color: #243B53;
+                        background: #FFFFFF;
+                        border: 1px solid #B8C7D6;
+                    }
+                    QMenu::item:selected {
+                        color: #12324A;
+                        background: #D6EDF7;
+                    }
+                """)
+            else:
+                app.setStyleSheet("")
+
+
     # ======================================================
     # CREATE TABLE
     # ======================================================
@@ -2777,42 +4013,17 @@ class DashboardWindow(QWidget):
         self.detected_next_button.setEnabled(self.detected_page_index < total_pages - 1)
 
     def show_detected_details(self, ap):
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Detected Access Point Details")
-        dialog.setMinimumWidth(430)
-        dialog.setStyleSheet(
-            "QDialog{background:#061529;color:#D7E7F5;}"
-            "QLabel{color:#D7E7F5;background:transparent;}"
-            "QPushButton{background:#087ED8;color:white;border:1px solid #19D7FF;border-radius:6px;padding:7px 14px;}"
-        )
-        layout = QVBoxLayout(dialog)
-        title = QLabel(str(ap.get("ssid") or "Hidden network"))
-        title.setStyleSheet("color:#19D7FF;font-size:16px;font-weight:bold;")
-        layout.addWidget(title)
-
-        fields = [
-            ("BSSID / MAC", ap.get("bssid", "—")),
-            ("Signal Strength", f'{ap.get("signal")}%' if ap.get("signal") is not None else "—"),
+        details = [
+            ("SSID", ap.get("ssid") or "Hidden network"),
+            ("BSSID", ap.get("bssid", "—")),
+            ("Signal Strength", f"{ap.get('signal')}%" if ap.get("signal") is not None else "—"),
             ("Channel", ap.get("channel", "—")),
             ("Authentication", ap.get("authentication") or "Not reported"),
             ("Encryption", ap.get("encryption") or "Not reported"),
-            ("Detection Status", ap.get("status", "Unknown")),
-            ("Detected At", ap.get("detected_at", "—")),
+            ("Status", ap.get("status", "Unknown")),
+            ("Last Seen", ap.get("detected_at", "—")),
         ]
-        for label_text, value in fields:
-            line = QHBoxLayout()
-            label = QLabel(f"{label_text}:")
-            label.setStyleSheet("color:#19D7FF;font-weight:bold;")
-            value_label = QLabel(str(value))
-            value_label.setWordWrap(True)
-            line.addWidget(label)
-            line.addWidget(value_label, 1)
-            layout.addLayout(line)
-
-        close_button = QPushButton("Close")
-        close_button.clicked.connect(dialog.accept)
-        layout.addWidget(close_button)
-        dialog.exec()
+        self.show_details_dialog("Access Point Details", details)
 
     def add_detected_to_trusted(self, ssid, bssid):
         if not ssid or not bssid:
@@ -2862,69 +4073,335 @@ class DashboardWindow(QWidget):
 
     def refresh_trusted(self):
         rows = self.database.get_trusted_networks()
-        self.trusted_table.setRowCount(
-            len(rows)
-        )
-        for row, network in enumerate(
-            rows
-        ):
+        self.trusted_table.setRowCount(len(rows))
+        counts = {"total": len(rows), "home": 0, "office": 0}
+        for row_index, network in enumerate(rows):
+            kind = (network["network_type"] or "Other").strip().lower()
+            if kind == "home":
+                counts["home"] += 1
+            elif kind == "office":
+                counts["office"] += 1
+            values = [network["ssid"], network["bssid"], network["network_type"] or "Other", network["description"] or "—", network["added_at"]]
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                if column == 0:
+                    item.setData(Qt.UserRole, network["id"])
+                self.trusted_table.setItem(row_index, column, item)
+        for key, value in counts.items():
+            self.trusted_stat_labels[key].setText(str(value))
+        if rows:
+            self.trusted_table.selectRow(0)
+        else:
+            for label in self.trusted_info_labels.values():
+                label.setText("—")
+            self.trusted_edit_button.setEnabled(False)
+            self.trusted_remove_button.setEnabled(False)
+
+    # ======================================================
+    # ALERTS: FILTERING, TABLE, DETAILS AND ACTIONS
+    # ======================================================
+    def _alert_value(self, alert, key, default=""):
+        try:
+            value = alert.get(key, default)
+        except AttributeError:
+            try:
+                value = alert[key]
+            except (KeyError, TypeError, IndexError):
+                value = default
+        return default if value is None else value
+
+    def _alert_risk(self, signal):
+        try:
+            value = float(str(signal).replace("%", "").strip())
+        except (TypeError, ValueError):
+            return "Unknown"
+        # UI indicator based on signal strength only; it is not a maliciousness score.
+        return "High" if value < 40 else "Medium" if value < 70 else "Low"
+
+    def apply_alert_filters(self):
+        if not hasattr(self, "alert_rows_cache"):
+            return
+        status_filter = self.alert_status_filter.currentText()
+        date_filter = self.alert_date_filter.currentText()
+        search = self.alert_search.text().strip().lower()
+        filtered = []
+        from datetime import datetime, timedelta
+        now = datetime.now()
+        for alert in self.alert_rows_cache:
+            status = str(self._alert_value(alert, "status", "New"))
+            if status_filter != "All Statuses" and status.lower() != status_filter.lower():
+                continue
+            if search:
+                searchable = " ".join(str(self._alert_value(alert, key, "")) for key in ("ssid", "bssid", "alert_type", "message", "status")).lower()
+                if search not in searchable:
+                    continue
+            if date_filter != "All Time":
+                raw_date = str(self._alert_value(alert, "created_at", ""))
+                parsed = None
+                for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S"):
+                    try:
+                        parsed = datetime.strptime(raw_date[:19], fmt)
+                        break
+                    except ValueError:
+                        pass
+                if parsed is not None:
+                    days = 7 if date_filter == "Last 7 Days" else 30
+                    if parsed < now - timedelta(days=days):
+                        continue
+            filtered.append(alert)
+        self.alert_filtered_rows = filtered
+        self.alert_current_page = 0
+        self.render_alerts_table()
+
+    def change_alert_page(self, direction):
+        max_page = max(0, (len(self.alert_filtered_rows) - 1) // self.alert_page_size)
+        self.alert_current_page = max(0, min(max_page, self.alert_current_page + direction))
+        self.render_alerts_table()
+
+    def render_alerts_table(self):
+        rows = self.alert_filtered_rows
+        total = len(rows)
+        start = self.alert_current_page * self.alert_page_size
+        current = rows[start:start + self.alert_page_size]
+        self.alerts_table.setRowCount(len(current))
+        for row_index, alert in enumerate(current):
+            signal = self._alert_value(alert, "signal", "—")
+            try:
+                signal_number = int(float(str(signal).replace("%", "")))
+            except (TypeError, ValueError):
+                signal_number = 0
+            risk = self._alert_risk(signal)
+            status = str(self._alert_value(alert, "status", "New"))
             values = [
-                network["ssid"],
-                network["bssid"],
-                network["description"],
-                network["added_at"]
+                start + row_index + 1,
+                self._alert_value(alert, "ssid", "Hidden network") or "Hidden network",
+                self._alert_value(alert, "bssid", "—"),
+                f"{signal_number}%",
+                self._alert_value(alert, "alert_type", "Suspicious AP"),
+                risk,
+                self._alert_value(alert, "created_at", "—"),
+                status,
             ]
-            for column, value in enumerate(
-                values
-            ):
-                self.trusted_table.setItem(
-                    row,
-                    column,
-                    QTableWidgetItem(
-                        str(value)
-                    )
-                )
-    # ======================================================
-    # REFRESH ALERTS
-    # ======================================================
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(str(value))
+                if col == 0:
+                    item.setData(Qt.UserRole, alert)
+                    item.setTextAlignment(Qt.AlignCenter)
+                elif col == 3:
+                    item.setForeground(QColor("#37D6A0" if signal_number >= 70 else "#F4C542" if signal_number >= 40 else "#FF6177"))
+                    item.setTextAlignment(Qt.AlignCenter)
+                elif col == 5:
+                    item.setTextAlignment(Qt.AlignCenter)
+                    item.setForeground(QColor("#FF6177" if risk == "High" else "#F4C542" if risk == "Medium" else "#37D6A0"))
+                elif col == 7:
+                    item.setTextAlignment(Qt.AlignCenter)
+                    item.setForeground(QColor("#37D6A0" if status.lower() == "resolved" else "#F4C542" if status.lower() == "under review" else "#FF6177"))
+                self.alerts_table.setItem(row_index, col, item)
+
+            view_button = QPushButton("View")
+            view_button.setCursor(Qt.PointingHandCursor)
+            view_button.setFixedHeight(25)
+            view_button.setStyleSheet("QPushButton{background:#073653;color:#BFEFFF;border:1px solid #147EAA;border-radius:5px;padding:2px 8px;font-size:9px;} QPushButton:hover{background:#0A5276;}")
+            view_button.clicked.connect(
+                lambda checked=False, a=alert: self.open_alert_from_table(a)
+            )
+            self.alerts_table.setCellWidget(row_index, 8, view_button)
+
+        self.alerts_count_label.setText(
+            f"Showing {start + 1 if total else 0} – {min(start + len(current), total)} of {total} alerts"
+        )
+        self.alerts_page_label.setText(str(self.alert_current_page + 1))
+        self.alerts_prev_button.setEnabled(self.alert_current_page > 0)
+        self.alerts_next_button.setEnabled((self.alert_current_page + 1) * self.alert_page_size < total)
+        if current:
+            self.alerts_table.selectRow(0)
+            self.on_alert_selected()
+        else:
+            self.selected_alert = None
+            self.update_alert_details(None)
+
+    def on_alert_selected(self):
+        selected = self.alerts_table.selectionModel().selectedRows()
+        if not selected:
+            return
+        item = self.alerts_table.item(selected[0].row(), 0)
+        if item:
+            alert = item.data(Qt.UserRole)
+            if alert:
+                self.select_alert_record(alert)
+
+    def select_alert_record(self, alert):
+        self.selected_alert = dict(alert)
+        self.update_alert_details(self.selected_alert)
+        for row in range(self.alerts_table.rowCount()):
+            item = self.alerts_table.item(row, 0)
+            if item and item.data(Qt.UserRole) and str(self._alert_value(item.data(Qt.UserRole), "bssid")) == str(self._alert_value(alert, "bssid")):
+                self.alerts_table.selectRow(row)
+                break
+
+    def update_alert_details(self, alert):
+        if alert is None:
+            for label in self.alert_detail_labels.values():
+                label.setText("—")
+            self.alert_signal_value.setText("—")
+            self.alert_signal_bar.setValue(0)
+            self.alert_signal_status.setText("No alert selected")
+            self.alert_resolve_button.setEnabled(False)
+            self.alert_export_button.setEnabled(False)
+            self.alert_ask_ai_button.setEnabled(False)
+            return
+
+        signal = self._alert_value(alert, "signal", "—")
+        try:
+            signal_number = max(0, min(100, int(float(str(signal).replace("%", "")))))
+        except (TypeError, ValueError):
+            signal_number = 0
+        risk = self._alert_risk(signal)
+        details = {
+            "ssid": self._alert_value(alert, "ssid", "Hidden network") or "Hidden network",
+            "bssid": self._alert_value(alert, "bssid", "—"),
+            "signal": f"{signal_number}%",
+            "channel": self._alert_value(alert, "channel", "—"),
+            "security": self._alert_value(alert, "security", self._alert_value(alert, "encryption", "—")),
+            "created_at": self._alert_value(alert, "created_at", "—"),
+            "status": self._alert_value(alert, "status", "New"),
+            "risk": risk,
+        }
+        for key, value in details.items():
+            self.alert_detail_labels[key].setText(str(value))
+        self.alert_signal_value.setText(f"{signal_number}%")
+        self.alert_signal_bar.setValue(signal_number)
+        color = "#FF5570" if signal_number < 40 else "#E7BD28" if signal_number < 70 else "#21D6A0"
+        self.alert_signal_bar.setStyleSheet(
+            f"QProgressBar{{background:#102A43;border:1px solid #1B4969;border-radius:6px;}}"
+            f"QProgressBar::chunk{{background:{color};border-radius:5px;}}"
+        )
+        self.alert_signal_status.setText(
+            "Weak Signal" if signal_number < 40 else "Medium Signal" if signal_number < 70 else "Strong Signal"
+        )
+        self.alert_resolve_button.setEnabled(str(details["status"]).lower() != "resolved")
+        self.alert_export_button.setEnabled(True)
+        self.alert_ask_ai_button.setEnabled(True)
+
+    def resolve_selected_alert(self):
+        if not self.selected_alert:
+            return
+        alert_id = self._alert_value(self.selected_alert, "id", None)
+        if alert_id is None:
+            QMessageBox.warning(self, "Cannot Resolve Alert", "This alert record does not contain an ID.")
+            return
+        # Support the status-update method name exposed by the active Database version.
+        updater = None
+        for method_name in ("update_alert_status", "set_alert_status", "resolve_alert"):
+            candidate = getattr(self.database, method_name, None)
+            if callable(candidate):
+                updater = candidate
+                break
+        if updater is None:
+            QMessageBox.information(
+                self, "Database Update Needed",
+                "The current database module does not expose an alert status update method. "
+                "The interface is ready, but this action needs to be connected to the database."
+            )
+            return
+        try:
+            try:
+                result = updater(alert_id, "Resolved")
+            except TypeError:
+                result = updater(alert_id)
+            if result is False:
+                raise RuntimeError("The database did not update the alert.")
+            self.refresh_alerts()
+            self.refresh_dashboard()
+            QMessageBox.information(self, "Alert Resolved", "The selected alert has been marked as resolved.")
+        except Exception as error:
+            QMessageBox.warning(self, "Update Failed", str(error))
+
+    def open_alert_from_table(self, alert):
+        """Select the row, refresh the side-by-side details, and open its details dialog."""
+        self.select_alert_record(alert)
+        self.view_selected_alert()
+
+    def view_selected_alert(self):
+        if not self.selected_alert:
+            return
+
+        alert = self.selected_alert
+        signal = self._alert_value(alert, "signal", "—")
+        signal_text = str(signal)
+        if signal_text not in ("—", "") and not signal_text.endswith("%"):
+            signal_text += "%"
+
+        details = [
+            ("SSID", self._alert_value(alert, "ssid", "—")),
+            ("BSSID", self._alert_value(alert, "bssid", "—")),
+            ("Signal Strength", signal_text),
+            ("Type", self._alert_value(alert, "alert_type", "Suspicious Access Point")),
+            ("Status", self._alert_value(alert, "status", "New")),
+            ("Detected", self._alert_value(alert, "created_at", "—")),
+        ]
+        risk_note = (
+            "The risk level is a visual indicator based on signal strength.\n"
+            "It does not prove that the access point is malicious."
+        )
+        self.show_details_dialog(
+            "Alert Details",
+            details,
+            note_title="Risk Note",
+            note_text=risk_note,
+        )
+
+    def export_selected_alert(self):
+        if not self.selected_alert:
+            return
+        path, _ = QFileDialog.getSaveFileName(self, "Export Alert", "security_alert.csv", "CSV Files (*.csv)")
+        if not path:
+            return
+        import csv
+        fields = ["id", "ssid", "bssid", "signal", "alert_type", "status", "created_at", "message"]
+        try:
+            with open(path, "w", newline="", encoding="utf-8-sig") as file:
+                writer = csv.DictWriter(file, fieldnames=fields, extrasaction="ignore")
+                writer.writeheader()
+                writer.writerow({key: self._alert_value(self.selected_alert, key, "") for key in fields})
+            QMessageBox.information(self, "Export Complete", "The selected alert was exported successfully.")
+        except Exception as error:
+            QMessageBox.critical(self, "Export Failed", str(error))
+
+    def ask_ai_about_selected_alert(self):
+        if not self.selected_alert:
+            return
+        alert = self.selected_alert
+        prompt = (
+            "Explain this security alert using its recorded details. "
+            f"SSID: {self._alert_value(alert, 'ssid', '—')}; "
+            f"BSSID: {self._alert_value(alert, 'bssid', '—')}; "
+            f"Signal: {self._alert_value(alert, 'signal', '—')}; "
+            f"Type: {self._alert_value(alert, 'alert_type', '—')}; "
+            f"Status: {self._alert_value(alert, 'status', '—')}. "
+            "Explain what the fields mean and suggest safe verification steps. "
+            "Do not assume the AP is malicious only because it is untrusted."
+        )
+        self.update_ai_suggestions(4)
+        self.toggle_ai_assistant()
+        self.ai_question_input.setText(prompt)
+        self.ai_question_input.setFocus()
+
     def refresh_alerts(self):
-        rows = self.database.get_alerts()
+        rows = [dict(row) for row in self.database.get_alerts()]
         if hasattr(self, "notification_badge"):
             self.update_notification_badge()
-        self.alerts_table.setRowCount(
-            len(rows)
-        )
-        for row, alert in enumerate(
-            rows
-        ):
-            values = [
-                alert["ssid"],
-                alert["bssid"],
-                f"{alert['signal']}%",
-                alert["alert_type"],
-                alert["status"],
-                alert["created_at"]
-            ]
-            for column, value in enumerate(
-                values
-            ):
-                item = QTableWidgetItem(
-                    str(value)
-                )
-                if column == 4:
-                    if alert["status"] == "New":
-                        item.setForeground(
-                            QColor("#FF5C70")
-                        )
-                    else:
-                        item.setForeground(
-                            QColor("#37E6A4")
-                        )
-                self.alerts_table.setItem(
-                    row,
-                    column,
-                    item
-                )
+        self.alert_rows_cache = rows
+        total = len(rows)
+        new_count = sum(1 for item in rows if str(self._alert_value(item, "status", "New")).lower() == "new")
+        review_count = sum(1 for item in rows if str(self._alert_value(item, "status", "")).lower() == "under review")
+        resolved_count = sum(1 for item in rows if str(self._alert_value(item, "status", "")).lower() == "resolved")
+        self.alert_total_card.findChild(QLabel, "alertStatValue").setText(str(total))
+        self.alert_new_card.findChild(QLabel, "alertStatValue").setText(str(new_count))
+        self.alert_review_card.findChild(QLabel, "alertStatValue").setText(str(review_count))
+        self.alert_resolved_card.findChild(QLabel, "alertStatValue").setText(str(resolved_count))
+        self.apply_alert_filters()
+
     # ======================================================
     # SCAN TABLE CONTEXT MENU
     # ======================================================
@@ -3155,3 +4632,322 @@ class DashboardWindow(QWidget):
             "Network Added",
             "Trusted network added successfully."
         )
+
+    # ======================================================
+    # AI SECURITY ASSISTANT - UI PREVIEW (NO API CONNECTION)
+    # ======================================================
+    def create_ai_assistant_panel(self):
+        panel = QFrame()
+        panel.setObjectName("aiAssistantPanel")
+        panel.setMinimumWidth(330)
+        panel.setMaximumWidth(370)
+        panel.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+        panel.setStyleSheet("""
+            QFrame#aiAssistantPanel {
+                background-color: #061A30;
+                border: 1px solid #176087;
+                border-radius: 13px;
+            }
+            QLabel { background: transparent; border: none; }
+            QPushButton { border-radius: 7px; }
+        """)
+
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(14, 13, 14, 13)
+        panel_layout.setSpacing(10)
+
+        # Keep the title row fixed while the assistant content scrolls below it.
+        header = QHBoxLayout()
+        header.setSpacing(8)
+
+        assistant_icon = QLabel()
+        assistant_icon.setFixedSize(30, 34)
+        assistant_icon.setAlignment(Qt.AlignCenter)
+        assistant_icon.setPixmap(
+            qta.icon("fa5s.robot", color="#19D7FF").pixmap(25, 25)
+        )
+        header.addWidget(assistant_icon)
+
+        title_area = QVBoxLayout()
+        title_area.setSpacing(3)
+        title = QLabel("AI Security Assistant")
+        title.setWordWrap(True)
+        title.setStyleSheet(
+            "color:#F2F8FF;font-size:12pt;font-weight:800;"
+        )
+        subtitle = QLabel("Your wireless security helper")
+        subtitle.setWordWrap(True)
+        subtitle.setStyleSheet("color:#89A8C4;font-size:8pt;")
+        title_area.addWidget(title)
+        title_area.addWidget(subtitle)
+        header.addLayout(title_area, 1)
+
+        new_chat_button = QPushButton("New Chat")
+        new_chat_button.setCursor(Qt.PointingHandCursor)
+        new_chat_button.setMinimumHeight(36)
+        new_chat_button.setStyleSheet(
+            "QPushButton{color:#B9D7EC;background:#0A2A46;"
+            "border:1px solid #1B4D6B;padding:6px 8px;}"
+            "QPushButton:hover{color:white;border-color:#19D7FF;}"
+        )
+        new_chat_button.clicked.connect(self.start_new_ai_chat)
+        header.addWidget(new_chat_button)
+
+        close_button = QPushButton("×")
+        close_button.setFixedSize(27, 30)
+        close_button.setCursor(Qt.PointingHandCursor)
+        close_button.setStyleSheet(
+            "QPushButton{color:#AFC5D8;background:transparent;border:none;"
+            "font-size:18pt;font-weight:bold;}"
+            "QPushButton:hover{color:#FFFFFF;background:#123653;}"
+        )
+        close_button.clicked.connect(self.toggle_ai_assistant)
+        header.addWidget(close_button)
+        panel_layout.addLayout(header)
+
+        # Scroll the panel body so the input and action buttons remain reachable
+        # even when the application window is short or the display is scaled.
+        body_scroll = QScrollArea()
+        body_scroll.setObjectName("aiAssistantScroll")
+        body_scroll.setWidgetResizable(True)
+        body_scroll.setFrameShape(QFrame.NoFrame)
+        body_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        body_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        body_scroll.setStyleSheet("""
+            QScrollArea#aiAssistantScroll {
+                background: transparent;
+                border: none;
+            }
+            QScrollArea#aiAssistantScroll QWidget#aiAssistantBody {
+                background: transparent;
+            }
+            QScrollBar:vertical {
+                background: #07172A;
+                width: 10px;
+                margin: 3px 1px 3px 4px;
+                border-radius: 5px;
+            }
+            QScrollBar::handle:vertical {
+                background: #286184;
+                min-height: 35px;
+                border-radius: 5px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background: #19BFEA;
+            }
+            QScrollBar::add-line:vertical,
+            QScrollBar::sub-line:vertical {
+                height: 0px;
+            }
+            QScrollBar::add-page:vertical,
+            QScrollBar::sub-page:vertical {
+                background: transparent;
+            }
+        """)
+
+        body = QWidget()
+        body.setObjectName("aiAssistantBody")
+        body.setStyleSheet("background:transparent;")
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(0, 2, 3, 3)
+        body_layout.setSpacing(10)
+
+        mode_label = QLabel("PREVIEW MODE  •  API NOT CONNECTED")
+        mode_label.setWordWrap(True)
+        mode_label.setAlignment(Qt.AlignCenter)
+        mode_label.setStyleSheet(
+            "color:#F2C46D;background:#302A1B;border:1px solid #6B572A;"
+            "border-radius:6px;padding:8px;font-size:8pt;font-weight:700;"
+        )
+        body_layout.addWidget(mode_label)
+
+        section_label = QLabel("SUGGESTED QUESTIONS")
+        section_label.setStyleSheet(
+            "color:#8FAFC9;font-size:8pt;font-weight:800;"
+            "letter-spacing:1px;padding-top:3px;"
+        )
+        body_layout.addWidget(section_label)
+
+        self.ai_suggestions_layout = QVBoxLayout()
+        self.ai_suggestions_layout.setSpacing(7)
+        body_layout.addLayout(self.ai_suggestions_layout)
+
+        conversation_label = QLabel("CONVERSATION")
+        conversation_label.setStyleSheet(
+            "color:#8FAFC9;font-size:8pt;font-weight:800;"
+            "letter-spacing:1px;padding-top:4px;"
+        )
+        body_layout.addWidget(conversation_label)
+
+        self.ai_chat_transcript = QTextEdit()
+        self.ai_chat_transcript.setReadOnly(True)
+        self.ai_chat_transcript.setAcceptRichText(True)
+        self.ai_chat_transcript.setLineWrapMode(QTextEdit.WidgetWidth)
+        self.ai_chat_transcript.setMinimumHeight(180)
+        self.ai_chat_transcript.setMaximumHeight(260)
+        self.ai_chat_transcript.setStyleSheet("""
+            QTextEdit {
+                color:#DCEAF6;
+                background:#031226;
+                border:1px solid #153C5B;
+                border-radius:9px;
+                padding:10px;
+                font-family:"Segoe UI";
+                font-size:10pt;
+                line-height:1.4;
+                selection-background-color:#087ED8;
+            }
+        """)
+        body_layout.addWidget(self.ai_chat_transcript)
+
+        input_label = QLabel("ASK ANYTHING")
+        input_label.setStyleSheet(
+            "color:#8FAFC9;font-size:8pt;font-weight:800;"
+            "letter-spacing:1px;"
+        )
+        body_layout.addWidget(input_label)
+
+        self.ai_question_input = QLineEdit()
+        self.ai_question_input.setPlaceholderText("Ask about Wi-Fi security...")
+        self.ai_question_input.setMinimumHeight(42)
+        self.ai_question_input.setStyleSheet(
+            "QLineEdit{color:#F0F7FF;background:#0A2945;"
+            "border:1px solid #1B4D6B;border-radius:8px;padding:8px 10px;}"
+            "QLineEdit:focus{border:1px solid #19D7FF;}"
+        )
+        self.ai_question_input.returnPressed.connect(self.send_ai_preview_message)
+        body_layout.addWidget(self.ai_question_input)
+
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        clear_button = QPushButton("Clear Chat")
+        clear_button.setMinimumHeight(38)
+        clear_button.setCursor(Qt.PointingHandCursor)
+        clear_button.setStyleSheet(
+            "QPushButton{color:#AFC5D8;background:#0A223B;"
+            "border:1px solid #244B68;padding:8px;}"
+            "QPushButton:hover{background:#123653;}"
+        )
+        clear_button.clicked.connect(self.clear_ai_chat)
+        actions.addWidget(clear_button)
+
+        self.ai_send_button = QPushButton("Send  ➤")
+        self.ai_send_button.setMinimumHeight(38)
+        self.ai_send_button.setCursor(Qt.PointingHandCursor)
+        self.ai_send_button.setStyleSheet(
+            "QPushButton{color:white;background:#087ED8;"
+            "border:1px solid #19D7FF;padding:8px 15px;font-weight:800;}"
+            "QPushButton:hover{background:#0A9AE8;}"
+        )
+        self.ai_send_button.clicked.connect(self.send_ai_preview_message)
+        actions.addWidget(self.ai_send_button)
+        body_layout.addLayout(actions)
+        body_layout.addStretch(1)
+
+        body_scroll.setWidget(body)
+        panel_layout.addWidget(body_scroll, 1)
+
+        self.ai_chat_transcript.append(
+            "<b style='color:#19D7FF'>Assistant</b><br>"
+            "Hi! I can help explain your Rogue Wi-Fi Detection System. "
+            "This is a visual preview; live AI responses will be enabled "
+            "when the API is connected."
+        )
+        self.update_ai_suggestions(0)
+        return panel
+
+    def toggle_ai_assistant(self):
+        if not hasattr(self, "ai_panel"):
+            return
+        is_open = self.ai_panel.isVisible()
+        self.ai_panel.setVisible(not is_open)
+        if not is_open:
+            self.ai_question_input.setFocus()
+
+    def update_ai_suggestions(self, page_index):
+        if not hasattr(self, "ai_suggestions_layout"):
+            return
+        suggestions_by_page = {
+            0: [
+                "What is the current security status?",
+                "Summarize the latest security alerts.",
+                "What do the dashboard statistics mean?",
+            ],
+            1: [
+                "Explain the latest Wi-Fi scan results.",
+                "Which networks should I review?",
+                "What does BSSID mean?",
+            ],
+            2: [
+                "Why is an access point marked suspicious?",
+                "Explain the difference between trusted and suspicious APs.",
+                "What information does a detected AP record contain?",
+            ],
+            3: [
+                "How do I register an authorized access point?",
+                "Why should I verify a BSSID before trusting it?",
+                "What is the purpose of the trusted list?",
+            ],
+            4: [
+                "Why was a security alert generated?",
+                "What should I check when an alert appears?",
+                "How do I review an alert?",
+            ],
+            5: [
+                "What does automatic scanning do?",
+                "How does the scan interval work?",
+                "Which settings affect alert notifications?",
+            ],
+        }
+        while self.ai_suggestions_layout.count():
+            item = self.ai_suggestions_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        for question in suggestions_by_page.get(page_index, suggestions_by_page[0]):
+            button = QPushButton(question)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setMinimumHeight(34)
+            button.setStyleSheet("QPushButton{color:#C8E3F4;text-align:left;background:#0A2945;border:1px solid #174B6B;border-radius:7px;padding:7px 9px;font-size:8pt;} QPushButton:hover{color:#FFFFFF;background:#103858;border-color:#19BFEA;}")
+            button.clicked.connect(lambda checked=False, text=question: self.use_ai_suggestion(text))
+            self.ai_suggestions_layout.addWidget(button)
+
+    def use_ai_suggestion(self, question):
+        self.ai_question_input.setText(question)
+        self.send_ai_preview_message()
+
+    def send_ai_preview_message(self):
+        question = self.ai_question_input.text().strip()
+        if not question:
+            return
+        self.ai_chat_transcript.append(
+            f"<br><b style='color:#8CCBFF'>You</b><br>{self._ai_html_escape(question)}"
+        )
+        self.ai_question_input.clear()
+        self.ai_chat_transcript.append(
+            "<br><b style='color:#19D7FF'>Assistant</b><br>Thanks for your question. The chat interface is ready, but it is currently in preview mode and is not connected to an AI service yet. Once the API is connected, I will be able to answer this question using the relevant system information."
+        )
+        self.ai_chat_transcript.verticalScrollBar().setValue(
+            self.ai_chat_transcript.verticalScrollBar().maximum()
+        )
+
+    @staticmethod
+    def _ai_html_escape(value):
+        return (str(value).replace("&", "&amp;")
+                .replace("<", "&lt;").replace(">", "&gt;")
+                .replace('"', "&quot;").replace("'", "&#39;"))
+
+    def clear_ai_chat(self):
+        self.ai_chat_transcript.clear()
+        self.ai_chat_transcript.append(
+            "<b style='color:#19D7FF'>Assistant</b><br>New conversation started. What would you like to know?"
+        )
+
+    def start_new_ai_chat(self):
+        self.clear_ai_chat()
+        self.ai_question_input.clear()
+        self.ai_question_input.setFocus()
+
+
+
+

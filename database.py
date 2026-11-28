@@ -19,6 +19,7 @@ class Database:
     def __init__(self, database_path=DATABASE_FILE):
         self.database_path = str(database_path)
         self.create_tables()
+        self._migrate_trusted_networks()
         self._create_indexes()
         self._remove_duplicate_detected_aps()
 
@@ -53,6 +54,9 @@ class Database:
                     ssid TEXT NOT NULL,
                     bssid TEXT NOT NULL UNIQUE,
                     description TEXT,
+                    network_type TEXT NOT NULL DEFAULT 'Other',
+                    approval_reason TEXT DEFAULT '',
+                    updated_at TEXT DEFAULT '',
                     added_at TEXT NOT NULL
                 )
             """)
@@ -83,6 +87,19 @@ class Database:
                     status TEXT NOT NULL
                 )
             """)
+
+
+    def _migrate_trusted_networks(self):
+        """Add trust-management metadata to existing trusted_networks tables."""
+        with self.connect() as connection:
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(trusted_networks)").fetchall()}
+            if "network_type" not in columns:
+                connection.execute("ALTER TABLE trusted_networks ADD COLUMN network_type TEXT NOT NULL DEFAULT 'Other'")
+            if "approval_reason" not in columns:
+                connection.execute("ALTER TABLE trusted_networks ADD COLUMN approval_reason TEXT DEFAULT ''")
+            if "updated_at" not in columns:
+                connection.execute("ALTER TABLE trusted_networks ADD COLUMN updated_at TEXT DEFAULT ''")
+            connection.execute("UPDATE trusted_networks SET updated_at = added_at WHERE updated_at IS NULL OR updated_at = ''")
 
     def _create_indexes(self):
         with self.connect() as connection:
@@ -121,23 +138,19 @@ class Database:
     # TRUSTED NETWORKS
     # ======================================================
 
-    def add_trusted_network(self, ssid, bssid, description=""):
+    def add_trusted_network(self, ssid, bssid, description="", network_type="Other", approval_reason=""):
         bssid = self._normalize_bssid(bssid)
         if not ssid or not bssid:
             return False
 
+        now = self._now()
         try:
             with self.connect() as connection:
                 connection.execute("""
                     INSERT INTO trusted_networks
-                    (ssid, bssid, description, added_at)
-                    VALUES (?, ?, ?, ?)
-                """, (
-                    ssid.strip(),
-                    bssid,
-                    description,
-                    self._now()
-                ))
+                    (ssid, bssid, description, network_type, approval_reason, added_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                """, (ssid.strip(), bssid, description.strip(), network_type, approval_reason.strip(), now, now))
             return True
         except sqlite3.IntegrityError:
             return False
@@ -172,18 +185,18 @@ class Database:
             """, (bssid,)).fetchone()
         return result is not None
 
-    def update_trusted_network(self, network_id, ssid, bssid, description=""):
+    def update_trusted_network(self, network_id, ssid, bssid, description="", network_type="Other", approval_reason=""):
         bssid = self._normalize_bssid(bssid)
         if not ssid or not bssid:
             return False
-
         try:
             with self.connect() as connection:
                 cursor = connection.execute("""
                     UPDATE trusted_networks
-                    SET ssid = ?, bssid = ?, description = ?
+                    SET ssid = ?, bssid = ?, description = ?, network_type = ?,
+                        approval_reason = ?, updated_at = ?
                     WHERE id = ?
-                """, (ssid.strip(), bssid, description, network_id))
+                """, (ssid.strip(), bssid, description.strip(), network_type, approval_reason.strip(), self._now(), network_id))
                 return cursor.rowcount > 0
         except sqlite3.IntegrityError:
             return False
