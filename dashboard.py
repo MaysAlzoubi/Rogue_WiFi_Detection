@@ -2641,7 +2641,9 @@ class DashboardWindow(QWidget):
         self.alert_resolve_button.setStyleSheet("QPushButton{background:#063D36;color:#DFFFF5;border:1px solid #13B98C;border-radius:6px;padding:7px 12px;font-weight:700;} QPushButton:hover{background:#07594B;}")
         self.alert_export_button.setStyleSheet("QPushButton{background:#09223C;color:#D7E7F5;border:1px solid #245273;border-radius:6px;padding:7px 12px;font-weight:700;} QPushButton:hover{background:#0C4267;}")
         self.alert_resolve_button.clicked.connect(self.resolve_selected_alert)
-        self.alert_export_button.clicked.connect(self.export_selected_alert)
+        self.alert_export_button.clicked.connect(
+            lambda checked=False: self.export_selected_alert()
+        )
         action_row.addWidget(self.alert_resolve_button)
         action_row.addWidget(self.alert_export_button)
         details_layout.addLayout(action_row)
@@ -4279,7 +4281,22 @@ class DashboardWindow(QWidget):
         self.alert_signal_status.setText(
             "Weak Signal" if signal_number < 40 else "Medium Signal" if signal_number < 70 else "Strong Signal"
         )
-        self.alert_resolve_button.setEnabled(str(details["status"]).lower() != "resolved")
+        is_resolved = str(details["status"]).strip().lower() == "resolved"
+        if is_resolved:
+            self.alert_resolve_button.setText("  Reopen Alert")
+            self.alert_resolve_button.setIcon(qta.icon("fa5s.undo", color="#FFFFFF"))
+            self.alert_resolve_button.setStyleSheet(
+                "QPushButton{background:#123B62;color:#E6F5FF;border:1px solid #28A9D8;border-radius:6px;padding:7px 12px;font-weight:700;} "
+                "QPushButton:hover{background:#18527F;}"
+            )
+        else:
+            self.alert_resolve_button.setText("  Mark as Resolved")
+            self.alert_resolve_button.setIcon(qta.icon("fa5s.check", color="#FFFFFF"))
+            self.alert_resolve_button.setStyleSheet(
+                "QPushButton{background:#063D36;color:#DFFFF5;border:1px solid #13B98C;border-radius:6px;padding:7px 12px;font-weight:700;} "
+                "QPushButton:hover{background:#07594B;}"
+            )
+        self.alert_resolve_button.setEnabled(True)
         self.alert_export_button.setEnabled(True)
         self.alert_ask_ai_button.setEnabled(True)
 
@@ -4288,32 +4305,32 @@ class DashboardWindow(QWidget):
             return
         alert_id = self._alert_value(self.selected_alert, "id", None)
         if alert_id is None:
-            QMessageBox.warning(self, "Cannot Resolve Alert", "This alert record does not contain an ID.")
+            QMessageBox.warning(self, "Cannot Update Alert", "This alert record does not contain an ID.")
             return
-        # Support the status-update method name exposed by the active Database version.
-        updater = None
-        for method_name in ("update_alert_status", "set_alert_status", "resolve_alert"):
-            candidate = getattr(self.database, method_name, None)
-            if callable(candidate):
-                updater = candidate
-                break
-        if updater is None:
-            QMessageBox.information(
+
+        current_status = str(self._alert_value(self.selected_alert, "status", "New")).strip().lower()
+        reopening = current_status == "resolved"
+        method_name = "reopen_alert" if reopening else "close_alert"
+        updater = getattr(self.database, method_name, None)
+        if not callable(updater):
+            QMessageBox.warning(
                 self, "Database Update Needed",
-                "The current database module does not expose an alert status update method. "
-                "The interface is ready, but this action needs to be connected to the database."
+                f"The database module does not provide the required {method_name} method."
             )
             return
+
         try:
-            try:
-                result = updater(alert_id, "Resolved")
-            except TypeError:
-                result = updater(alert_id)
+            result = updater(alert_id)
             if result is False:
-                raise RuntimeError("The database did not update the alert.")
+                raise RuntimeError("The database did not update the alert status.")
             self.refresh_alerts()
             self.refresh_dashboard()
-            QMessageBox.information(self, "Alert Resolved", "The selected alert has been marked as resolved.")
+            QMessageBox.information(
+                self,
+                "Alert Reopened" if reopening else "Alert Resolved",
+                "The selected alert has been reopened and its status is now New."
+                if reopening else "The selected alert has been marked as resolved."
+            )
         except Exception as error:
             QMessageBox.warning(self, "Update Failed", str(error))
 
@@ -4352,21 +4369,67 @@ class DashboardWindow(QWidget):
         )
 
     def export_selected_alert(self):
-        if not self.selected_alert:
+        """Export the currently selected alert to a CSV file."""
+        alert = self.selected_alert
+
+        # If the selection reference was cleared, recover it from the table's
+        # currently selected row before reporting that no alert is selected.
+        if not alert and hasattr(self, "alerts_table"):
+            selected_rows = self.alerts_table.selectionModel().selectedRows()
+            if selected_rows:
+                item = self.alerts_table.item(selected_rows[0].row(), 0)
+                if item:
+                    alert = item.data(Qt.UserRole)
+
+        if not alert:
+            QMessageBox.warning(
+                self,
+                "No Alert Selected",
+                "Please select an alert from the table before exporting it.",
+            )
             return
-        path, _ = QFileDialog.getSaveFileName(self, "Export Alert", "security_alert.csv", "CSV Files (*.csv)")
+
+        alert_id = self._alert_value(alert, "id", "")
+        bssid = str(self._alert_value(alert, "bssid", "alert")).strip()
+        safe_bssid = re.sub(r"[^A-Za-z0-9_-]+", "_", bssid).strip("_") or "alert"
+        default_name = f"security_alert_{safe_bssid}.csv"
+
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Alert",
+            default_name,
+            "CSV Files (*.csv)",
+        )
         if not path:
             return
-        import csv
-        fields = ["id", "ssid", "bssid", "signal", "alert_type", "status", "created_at", "message"]
+        if not path.lower().endswith(".csv"):
+            path += ".csv"
+
+        fields = [
+            "id", "ssid", "bssid", "signal", "alert_type",
+            "status", "created_at", "message",
+        ]
         try:
-            with open(path, "w", newline="", encoding="utf-8-sig") as file:
-                writer = csv.DictWriter(file, fieldnames=fields, extrasaction="ignore")
+            row = {
+                key: self._alert_value(alert, key, "")
+                for key in fields
+            }
+            with open(path, "w", newline="", encoding="utf-8-sig") as csv_file:
+                writer = csv.DictWriter(csv_file, fieldnames=fields)
                 writer.writeheader()
-                writer.writerow({key: self._alert_value(self.selected_alert, key, "") for key in fields})
-            QMessageBox.information(self, "Export Complete", "The selected alert was exported successfully.")
+                writer.writerow(row)
+
+            QMessageBox.information(
+                self,
+                "Export Complete",
+                f"The selected alert was exported successfully.\n\nSaved to:\n{path}",
+            )
         except Exception as error:
-            QMessageBox.critical(self, "Export Failed", str(error))
+            QMessageBox.critical(
+                self,
+                "Export Failed",
+                f"Could not export the selected alert.\n{error}",
+            )
 
     def ask_ai_about_selected_alert(self):
         if not self.selected_alert:

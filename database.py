@@ -376,6 +376,16 @@ class Database:
             """, ("Resolved", alert_id))
             return cursor.rowcount > 0
 
+    def reopen_alert(self, alert_id):
+        """Reopen a resolved alert by returning its status to New."""
+        with self.connect() as connection:
+            cursor = connection.execute("""
+                UPDATE alerts
+                SET status = ?
+                WHERE id = ? AND status = ?
+            """, ("New", alert_id, "Resolved"))
+            return cursor.rowcount > 0
+
 
 # ==========================================================
 # DATABASE TEST
